@@ -388,9 +388,8 @@ function judgeWorkDay_(d) {
   if (d.duplicated) issue('error', '同じ日の勤怠が 2 行以上あります');
   if (d.timeError) issue('error', d.timeError);
   if (d.past && !d.clockIn !== !d.clockOut) issue('error', '出勤か退勤の時刻が入っていません');
-  if (d.paidLeavePending || d.applications.some(function (a) { return a.status === 'pending'; })) {
-    issue('error', '承認待ちの申請があります');
-  }
+  const pending = d.paidLeavePending || d.applications.some(function (a) { return a.status === 'pending'; });
+  if (pending) issue('error', '承認待ちの申請があります');
   if (d.paidLeave) {
     r.notes.push('有給');
     if (worked) issue('error', '有給の日に出勤の記録があります');
@@ -408,7 +407,7 @@ function judgeWorkDay_(d) {
       r.absence = r.planned;
       r.notes.push('欠勤');
       if (d.shiftReadable && !d.planned) issue('warning', '欠勤が承認された日が、シフト表では休みになっています（給与から引いていません）', cell);
-    } else if (d.planned && d.past && !d.clockIn && !d.clockOut) {
+    } else if (d.planned && d.past && !d.clockIn && !d.clockOut && !pending) {
       issue('error', 'シフトでは出勤の日ですが、出勤の記録も申請もありません（欠勤なら、シフト表に「欠勤」と書いてください）');
     } else if (d.shiftExists && !d.shiftReadable && d.past) {
       issue('warning', 'シフト表が空欄か仮のまま、または書き方を読み取れません（欠勤かどうかを確認できません）', cell);
@@ -737,6 +736,7 @@ function calculatePayroll_(src, staff) {
   const retired = toYmdString_(staff.retire_date);
   const birthDate = toYmdString_(staff.birth_date);
   const hasSalary = terms.monthlySalary > 0 && isYen_(terms.monthlySalary);
+  const canCalculate = !!settings && !!src.rates && hasSalary; // 決まり・料率の誤りは payrollMonthIssues_ が知らせる
   if (!hasSalary) error('月給が登録されていません（スタッフ管理）');
   if (staff.transportation && !isYen_(staff.transportation)) error('交通費が、円単位の数字ではありません（スタッフ管理）');
   if (src.payHistory.some(function (h) {
@@ -765,7 +765,7 @@ function calculatePayroll_(src, staff) {
         return Math.abs(g - monthly) <= Math.abs(best - monthly) ? g : best;
       });
       error('標準報酬月額が登録されていません（スタッフ管理）'
-        + (hasSalary ? '。仮に ' + formatYen_(standardMonthly) + ' 円として社会保険料を計算しています' : ''));
+        + (canCalculate ? '。仮に ' + formatYen_(standardMonthly) + ' 円として社会保険料を計算しています' : ''));
     }
     if (!birthDate) error('生年月日が登録されていないため、介護保険料がかかるか判定できません（スタッフ管理）');
     else if (src.ym >= monthReachingAge_(birthDate, 70)) error('70 歳以上の人の社会保険料は、自動計算に対応していません');
@@ -795,7 +795,7 @@ function calculatePayroll_(src, staff) {
   const slip = Object.assign({ staffId: String(staff.staff_id), name: String(staff.name) }, time, {
     incentiveDetail: input.incentives.map(function (x) { return x.name + ' ' + formatYen_(x.amount) + '円'; }).join('、'),
   });
-  if (settings && src.rates && hasSalary && employedDays > 0) {
+  if (canCalculate && employedDays > 0) {
     if (employedDays < days.length) {
       if (!settings.prorationMethod) error('月の途中の入社・退職ですが、日割りの方法が決まっていません（設定）');
       else if (settings.prorationMethod === 'hours' && !time.plannedMinutes) error('シフトがないため、基本給を日割りできません');

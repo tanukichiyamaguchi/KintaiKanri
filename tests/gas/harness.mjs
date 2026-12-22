@@ -67,8 +67,8 @@ export function createGas(options = {}) {
       if (body) event.postData = { contents: JSON.stringify(body) };
       const text = evaluate(`${body ? 'doPost' : 'doGet'}(${JSON.stringify(event)}).getContent()`);
       const result = JSON.parse(text);
-      // 断るときは success: false と理由。うまくいったときは error がない
-      if ((result.success === false) !== !!result.error) throw new Error(action + ' の返事がおかしい: ' + text);
+      // うまくいったら success: true、断るときは success: false と理由
+      if (typeof result.success !== 'boolean' || result.success === !!result.error) throw new Error(action + ' の返事がおかしい: ' + text);
       return result;
     },
     hasSheet: name => evaluate(`!!__book.getSheetByName(${JSON.stringify(name)})`),

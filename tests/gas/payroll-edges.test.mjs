@@ -1,0 +1,481 @@
+// 給与計算の境目のテスト: ちょうどの値・今日の分・空欄・余分な行・確定した後の変化。
+// 期待値は手計算（1 時間あたりの賃金はちょうど 1,500 円 = 1 分 25 円）。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createShop, november, weekdays, messages, ICHIRO, HANAKO, TABLES } from './shop.mjs';
+
+const NAME = '試験 一郎';
+const FULL = '10:00-19:00';
+const WORKED = ['10:00', '19:00'];
+const fill = (days, value) => Object.fromEntries(days.map(d => [d, value]));
+const weekdayList = ym => Object.keys(weekdays(ym, 1)).map(Number);
+const issuesOf = (options, staff) => {
+  const shop = november(options);
+  if (staff) shop.setStaff(ICHIRO, staff);
+  return shop.payroll('2026-11').issues.map(x => [x.level, x.message]);
+};
+const about = (issues, text) => issues.filter(x => x[1].includes(text)).map(x => x[1]);
+
+// ------------------------------------------------------------
+// 1 日の判定
+// ------------------------------------------------------------
+
+test('今日の分は、打刻の途中でも、記録がまだなくても、誤りにしない。次の日になったら知らせる', () => {
+  const later = fill(weekdayList('2026-11').filter(d => d > 16), null);
+  const about16 = work => ['2026-11-16 15:00', '2026-11-17 09:00'].map(now => {
+    const shop = november({ now: '2026-11-16 15:00', work: { ...later, 16: work }, tax: null });
+    shop.now(now);
+    return about(shop.payroll('2026-11').issues.map(x => [x.level, x.message]), '11/16');
+  });
+  assert.deepEqual(about16(['10:00', '']), [[], ['出勤か退勤の時刻が入っていません: 11/16']]);
+  assert.deepEqual(about16(null),
+    [[], ['シフトでは出勤の日ですが、出勤の記録も申請もありません（欠勤なら、シフト表に「欠勤」と書いてください）: 11/16']]);
+});
+
+test('承認待ちの欠勤は、まだ引かない。承認を待っていることだけを知らせる', () => {
+  const { slip, issues } = november({ work: { 4: null }, applications: [['absence', 'pending']] }).payroll('2026-11');
+  assert.deepEqual([slip.absenceMinutes, slip.absenceDeduction], [0, 0]);
+  assert.deepEqual(messages({ issues }), ['承認待ちの申請があります: 11/4']);
+});
+
+test('休憩: 手動で直していないのにシートの分数が自動と違えば、自動で計算して知らせる', () => {
+  const breakOf = minutes => {
+    const { slip, issues } = november({ work: { 4: ['10:00', '19:00', minutes] } }).payroll('2026-11');
+    assert.equal(slip.workMinutes, 21 * 480);
+    return issues.map(x => [x.level, x.message.split(': ')[1]]);
+  };
+  assert.deepEqual([60, ''].map(breakOf), [[], []]);
+  assert.deepEqual(breakOf(45), [['warning', '11/4（シート 45分・自動 60分）']]);
+  assert.deepEqual(breakOf('1時間'), [['warning', '11/4（シート 読み取れない値・自動 60分）']]);
+  // 手動の休憩は、そのまま使う。法律の時間より 1 分でも短ければ知らせる
+  assert.deepEqual(about(issuesOf({ work: { 4: ['10:00', '19:00', 59, '', true] } }), '休憩が'),
+    ['休憩が法律の時間（6 時間を超えたら 45 分、8 時間を超えたら 60 分）より短い日があります: 11/4（59分）']);
+});
+
+test('時刻がなく実労働分だけの行には、休憩についての注意を出さない', () => {
+  const shop = november({ tax: null });
+  shop.gas.evaluate(`(function () {
+    const sheet = getAttendanceSheet(2026, 11);
+    sheet.appendRow(toTableRow_({ headers: getHeaderRow_(sheet) }, { date: '2026-11-07', staff_id: '${ICHIRO}', work_minutes: 500, break_minutes: 30 }));
+  })()`);
+  shop.tax('2026-11', ICHIRO, 5000, 10000);
+  assert.deepEqual(messages(shop.payroll('2026-11')), [
+    '出勤・退勤の時刻がなく、実労働分だけが入っています（勤怠シートの行を確認してください）: 11/7（500分）',
+    '残業・シフト外勤務の申請が承認されていません（働いた時間なので、手当は計算に入れています）: 11/7（500分）',
+  ]);
+});
+
+test('計算に影響した日の説明: 法定休日労働・シフト外勤務・所定外・時刻変更・理由の区分がない遅刻', () => {
+  const daysOf = options => {
+    const { days, issues } = november(options).payroll('2026-11');
+    return [days.map(x => [Number(x.date.slice(8)), x.note]), messages({ issues })];
+  };
+  assert.deepEqual(daysOf({ work: { 1: WORKED, 7: WORKED } })[0], [
+    [1, 'シフト外勤務・所定外480分'], [6, '残業240分'], [7, '法定休日労働・シフト外勤務'],
+  ]);
+  const actual = (actualStart, actualEnd, more) => ({ actualStart, actualEnd, ...more });
+  // 時刻変更・シフト外勤務が承認されていれば、予定より長くても「申請が承認されていません」とは出さない
+  assert.deepEqual(daysOf({ work: { 4: ['12:00', '21:30'] }, applications: [['shift_change', 'approved', actual('12:00', '21:30')]] }),
+    [[[4, '時刻変更・残業30分']], []]);
+  assert.deepEqual(daysOf({ work: { 7: WORKED }, applications: [['extra_work', 'approved', actual('10:00', '19:00'), 7]] }),
+    [[[7, 'シフト外勤務・残業240分・所定外240分']], []]);
+  assert.deepEqual(daysOf({ work: { 4: ['11:00', '19:00', 60, '', true] }, applications: [['late_arrival', 'approved', actual('11:00', '19:00')]] }),
+    [[[4, '遅刻60分（理由区分なし）']], ['予定より短い勤務があります（個人都合の遅刻・早退として承認されていないため、控除していません）: 11/4（60分）']]);
+});
+
+test('休憩も長かった日は、遅刻として承認された分だけを引き、残りは引かずに知らせる', () => {
+  const { slip, issues } = november({
+    work: { 4: ['10:30', '19:00', 90, '', true] }, // 実働 7 時間 = 60 分の不足
+    applications: [['late_arrival', 'approved', { reasonType: 'personal', actualStart: '10:30', actualEnd: '19:00' }]],
+  }).payroll('2026-11');
+  assert.deepEqual([slip.lateEarlyMinutes, slip.lateEarlyDeduction], [30, 750]);
+  assert.deepEqual(issues.map(x => [x.level, x.message]),
+    [['warning', '予定より短い勤務があります（個人都合の遅刻・早退として承認されていないため、控除していません）: 11/4（30分）']]);
+});
+
+test('申請の時刻と勤怠の時刻を比べるのは、承認されていて、時刻が書いてある申請だけ', () => {
+  const times = { actualStart: '10:00', actualEnd: '21:00' };
+  assert.deepEqual(issuesOf({ applications: [['overtime', 'rejected', times]] }), []);
+  assert.deepEqual(issuesOf({ work: { 4: ['10:30', '19:00', 60, '', true] }, applications: [['late_arrival', 'approved', { reasonType: 'personal' }]] }), []);
+});
+
+test('有給の日のシフトが空欄でも、計算は止まらずに知らせる', () => {
+  const shop = november({ shift: { 4: '' }, work: { 4: null } });
+  shop.paidLeave(ICHIRO, '2026-11-04');
+  const { slip, issues } = shop.payroll('2026-11');
+  assert.equal(slip.grossPay, 260000);
+  assert.deepEqual(issues.map(x => [x.level, x.message]),
+    [['warning', '有給の日が、シフト表では有給にも出勤の日にもなっていません（もともと休みの日には、有給は使えません）: 11/4（記入なし）']]);
+});
+
+test('退職した後の日の有給の記録は、有給の日数に数えない', () => {
+  const shop = november({ work: fill([23, 24, 25, 26, 27, 30], null) });
+  shop.setStaff(ICHIRO, { status: 'inactive', retire_date: '2026-11-20' });
+  shop.paidLeave(ICHIRO, '2026-11-24');
+  assert.equal(shop.payroll('2026-11').slip.paidLeaveDays, 0);
+});
+
+// ------------------------------------------------------------
+// ちょうどの金額・日付
+// ------------------------------------------------------------
+
+test('歩合の割増もちょうど 50 銭は切り上げる。差引支給額が 0 円なら確定できる', () => {
+  // 総労働 168 時間・深夜 5 時間: 336 ÷ 168 × 5 × 0.25 = 2.5 円
+  const night = november({ shift: { 4: '18:00-03:00' }, work: { 4: ['18:00', '03:00'] } });
+  night.tax('2026-11', ICHIRO, 5000, 10000, { incentives: [{ name: '店販', amount: 336 }] });
+  assert.equal(night.payroll('2026-11').slip.incentivePremium, 3);
+
+  const zero = november({ tax: [211806, 10000] }); // 260,000 − 健保など 36,894 − 雇用 1,300 = 221,806
+  assert.equal(zero.payroll('2026-11').slip.netPay, 0);
+  assert.equal(zero.finalize('2026-11').success, true);
+});
+
+test('支給が 0 円の月は、税額を調べる額も 0 円（マイナスにしない）', () => {
+  const absent = weekdays('2026-11', '欠勤');
+  const { slip } = november({ shift: { ...absent, 29: '欠勤' }, work: weekdays('2026-11', null) }).payroll('2026-11');
+  assert.deepEqual([slip.absenceDeduction, slip.grossPay, slip.taxableAmount], [260000, 0, 0]); // 22 日 = 264,000 円でも、基本給まで
+});
+
+test('標準報酬月額の一覧は 50 等級。未登録のときの仮の額は、月給 + 交通費がちょうど間なら上の等級', () => {
+  const steps = [[58, 10, 5], [104, 6, 2], [118, 8, 5], [160, 10, 5], [220, 20, 9], [410, 30, 11], [750, 40, 3], [880, 50, 4], [1090, 60, 6]];
+  const grades = steps.flatMap(([from, step, count]) => Array.from({ length: count }, (_, i) => (from + step * i) * 1000));
+  assert.equal(grades.length, 50);
+  assert.deepEqual(JSON.parse(createShop().gas.evaluate('JSON.stringify(STANDARD_MONTHLY_GRADES)')), grades);
+
+  const month = values => {
+    const shop = november();
+    shop.setStaff(ICHIRO, { standard_monthly: '', ...values });
+    return shop.payroll('2026-11');
+  };
+  assert.equal(month({ monthly_salary: 250000 }).slip.standardMonthly, 260000);
+  assert.equal(month({ monthly_salary: 249999 }).slip.standardMonthly, 240000);
+  assert.equal(month({ monthly_salary: 245000, transportation: 5000 }).slip.standardMonthly, 260000);
+  assert.deepEqual(messages(month({ monthly_salary: 250000 }), 'error'),
+    ['標準報酬月額が登録されていません（スタッフ管理）。仮に 260,000 円として社会保険料を計算しています']);
+  const none = month({ monthly_salary: 0 });
+  assert.deepEqual(messages(none, 'error'), ['月給が登録されていません（スタッフ管理）', '標準報酬月額が登録されていません（スタッフ管理）']);
+  assert.equal(none.slip.netPay, undefined);
+  // 給与計算の決まりがなく、金額を出せない月は「仮に計算しています」と書かない
+  const undecided = november({ settings: null, tax: null });
+  undecided.setStaff(ICHIRO, { standard_monthly: '' });
+  assert.equal(messages(undecided.payroll('2026-11'), 'error')[0], '標準報酬月額が登録されていません（スタッフ管理）');
+});
+
+test('15 歳になるのは誕生日の前日。それより前の月は、生年月日の間違いとみなす', () => {
+  const young = birth_date => about(issuesOf({}, { birth_date }), '15 歳').length;
+  assert.deepEqual([young('2011-12-01'), young('2011-12-02')], [0, 1]); // 11/30 と 12/1 に 15 歳
+});
+
+test('交通費が空欄なら 0 円。その月に 1 日も在籍していなければ、金額を出さない', () => {
+  assert.deepEqual(issuesOf({}, { transportation: '' }), []);
+  const slipOf = (hire_date, work) => {
+    const shop = november({ work });
+    shop.setStaff(ICHIRO, { hire_date });
+    return shop.payroll('2026-11').slip;
+  };
+  assert.deepEqual([slipOf('2026-12-01').baseSalary, slipOf('2026-12-01').netPay], [undefined, undefined]);
+  assert.equal(slipOf('2026-11-30', fill(weekdayList('2026-11').slice(0, -1), null)).baseSalary, 8667); // 260,000 ÷ 30 日
+});
+
+test('日割りの説明には、月の途中になった入社日・退職日だけを書く', () => {
+  const reasonOf = (hire_date, retire_date) => {
+    const outside = weekdayList('2026-11').filter(d => d < Number(hire_date.slice(8)) || d > Number(retire_date.slice(8)));
+    const shop = november({ work: fill(outside, null) });
+    shop.setStaff(ICHIRO, { hire_date, retire_date, status: 'inactive' });
+    return about(shop.payroll('2026-11').issues.map(x => [x.level, x.message]), '日割り')[0].split(' のため')[0];
+  };
+  assert.equal(reasonOf('2026-11-13', '2026-11-30'), '入社日 11/13');
+  assert.equal(reasonOf('2026-11-01', '2026-11-20'), '退職日 11/20');
+  assert.equal(reasonOf('2026-11-04', '2026-11-20'), '入社日 11/4・退職日 11/20');
+});
+
+test('欠勤が半分以上の月の注意: 半分ちょうどから出し、働いた分より多く払う月には出さない', () => {
+  // 11/29（日）も出勤のシフトにすると 22 日 = 176 時間。1 か月平均の 173.3 時間より長い
+  const warned = (absentDays, { sunday = FULL, salary = 260000 } = {}) => {
+    const days = [...weekdayList('2026-11'), ...(sunday ? [29] : [])].sort((a, b) => a - b);
+    const absent = days.slice(0, absentDays);
+    const shop = november({ shift: { ...(sunday && { 29: sunday }), ...fill(absent, '欠勤') }, work: { ...(sunday && { 29: WORKED }), ...fill(absent, null) } });
+    shop.setStaff(ICHIRO, { monthly_salary: salary });
+    return about(shop.payroll('2026-11').issues.map(x => [x.level, x.message]), '欠勤が半分以上').map(m => m.match(/（([\d,]+) 円）/)[1]);
+  };
+  assert.deepEqual([warned(11), warned(10)], [['132,000'], []]); // 11 日 × 12,000 円 > 260,000 − 132,000
+  assert.deepEqual(warned(11, { sunday: null }), []); // 21 日のうち 11 日: 128,000 円 > 10 日 × 12,000 円
+  assert.deepEqual(warned(12, { salary: 250000 }), ['115,384']); // 10 日 = 115,384.6 円
+});
+
+test('税額: 未入力なら、入力されていないことだけを知らせる。年末調整の欄が空なら 0 円', () => {
+  assert.deepEqual(issuesOf({ tax: null }), [['error', '所得税・住民税が入力されていません（0 以上の数字で入れてください）']]);
+  const shop = november();
+  shop.setCell('税額_202611', 1, '年末調整', '');
+  const { slip, issues } = shop.payroll('2026-11');
+  assert.deepEqual([issues, slip.yearEndAdjustment, slip.netPay], [[], 0, 206806]);
+});
+
+// ------------------------------------------------------------
+// シフトの組み方
+// ------------------------------------------------------------
+
+test('シフトの長さの注意は、出勤した日だけで、1 日でも出す', () => {
+  // 1 日の所定 7 時間の設定で、4 日だけ 8 時間のシフト
+  const seven = weekdays('2026-11', '10:00-17:45');
+  const one = issuesOf({
+    settings: { dailyMinutes: 420 }, shift: { ...seven, 4: FULL }, work: { ...weekdays('2026-11', ['10:00', '17:45', 45]), 4: WORKED },
+  });
+  assert.deepEqual(one, [['warning', '設定の「1 日の所定労働時間」より長いシフトが 1 日あります。シフトの時間（8 時間まで）は基本給に含むとして、所定外手当を付けていません']]);
+  // 10 時間のシフトの日を欠勤した月: その日の残業はない
+  assert.deepEqual(about(issuesOf({ shift: { 4: '10:00-21:00' }, work: { 4: null }, applications: [['absence', 'approved']] }), '8 時間を超えるシフト'), []);
+  // 短いシフトが 1 日あるだけなら、注意は出さない
+  assert.deepEqual(issuesOf({ shift: { 4: '10:00-16:45' }, work: { 4: ['10:00', '16:45', 45] } }), []);
+});
+
+test('予定が 1 か月平均の半分より少ないお知らせは、半分ちょうどなら出さない', () => {
+  // 1 か月平均 173 時間 20 分 = 10,400 分。10 日 × 8 時間 = 4,800 分に、11/16 の分を足す
+  const warned = cell => {
+    const rest = weekdayList('2026-11').filter(d => d > 16);
+    const [start, end] = cell === '休' ? [] : cell.split('-');
+    return about(issuesOf({ shift: { ...fill(rest, '休'), 16: cell }, work: { ...fill(rest, null), 16: start ? [start, end] : null } }), '1 か月平均の半分').length;
+  };
+  assert.deepEqual([warned('10:00-17:25'), warned('10:00-17:24'), warned('10:00-13:20')], [0, 1, 1]); // 5,200 分・5,199 分・5,000 分
+  const off = issuesOf({ shift: weekdays('2026-11', '休'), work: weekdays('2026-11', null) });
+  assert.deepEqual(off, [['error', '出勤も有給も 1 日もありません。1 か月働いていない月は、このアプリでは確定できません']]);
+});
+
+test('変形労働時間制の上限の注意は、週 44 時間 × 30 日 ÷ 7（11,314 分）を 1 分でも超えたら出す', () => {
+  const saturdays = cell => ({ 7: FULL, 14: FULL, 21: cell }); // 23 日 × 480 = 11,040 分 ＋ 21 日の分
+  const warned = cell => about(issuesOf({ settings: { variableHours: true }, shift: saturdays(cell) }), '変形労働時間制の上限').length;
+  assert.deepEqual([warned('10:00-14:34'), warned('10:00-14:35')], [0, 1]); // 274 分・275 分
+});
+
+test('有給の日の長さが分からないせいで所定外が付いたときだけ、日付を出して知らせる', () => {
+  const text = '有給の日を 1 日の所定労働時間で数えたため';
+  const pushed = (options, leaveDays) => {
+    const shop = november(options);
+    leaveDays.forEach(date => shop.paidLeave(ICHIRO, date));
+    const { issues, slip } = shop.payroll('2026-11');
+    return [slip.extraMinutes, about(issues.map(x => [x.level, x.message]), text).map(m => m.split(': ')[1])];
+  };
+  // 9〜14 日の週は 48 時間のシフト（44 時間を超えた 4 時間は所定に入らない）
+  const long = { 14: FULL };
+  assert.deepEqual(pushed({ shift: { ...long, 9: '有給' }, work: { 9: null, 14: WORKED } }, ['2026-11-09']), [240, ['11/14']]);
+  assert.deepEqual(pushed({ shift: long, work: { 9: null, 14: WORKED } }, ['2026-11-09']), [240, []]); // 有給の日のもとの時刻が残っている
+  assert.deepEqual(pushed({ shift: { ...long, 9: '欠勤', 25: '有給' }, work: { 9: null, 14: WORKED, 25: null } }, ['2026-11-25']), [240, []]); // 有給は別の週
+  // 変形労働時間制は月の総枠（11,314 分）で数える。24 日 × 480 分なので、最後の 30 日に付く
+  const six = { 7: FULL, 14: FULL, 21: FULL };
+  assert.deepEqual(pushed({
+    settings: { variableHours: true }, shift: { ...six, 4: '有給' }, work: { 4: null, 7: WORKED, 14: WORKED, 21: WORKED },
+  }, ['2026-11-04']), [206, ['11/30']]);
+
+  // 月初の週に前の月の有給があるとき: 12/5（土）に付く。変形なら、前の月の有給は関係しない
+  const december = variableHours => {
+    const shop = createShop({ now: '2027-01-10 12:00', settings: { variableHours } });
+    const days = Array.from({ length: 31 }, (_, i) => i + 1).filter(d => variableHours ? (d + 1) % 7 !== 0 : d === 5 || weekdays('2026-12', 1)[d]); // 12/6 が日曜
+    shop.shift('2026-11', { [NAME]: { 30: '有給' } });
+    shop.paidLeave(ICHIRO, '2026-11-30');
+    shop.shift('2026-12', { [NAME]: fill(days, FULL) });
+    shop.work('2026-12', ICHIRO, fill(days, WORKED));
+    return about(shop.payroll('2026-12').issues.map(x => [x.level, x.message]), text).map(m => m.split(': ')[1]);
+  };
+  assert.deepEqual([december(false), december(true)], [['12/5'], []]);
+});
+
+test('1 か月すべて有給で、シフトの時刻が 1 つもない人に、「シフトが短い人です」とは出さない', () => {
+  const shop = november({ shift: weekdays('2026-11', '有給'), work: weekdays('2026-11', null) });
+  weekdayList('2026-11').forEach(d => shop.paidLeave(ICHIRO, `2026-11-${String(d).padStart(2, '0')}`));
+  assert.deepEqual(shop.payroll('2026-11').issues, []);
+});
+
+test('月初の週に入らない前の月の誤りは、この月の計算を止めない', () => {
+  const shop = november({ now: '2027-01-10 12:00', work: { 28: WORKED } });
+  shop.shift('2026-12', { [NAME]: weekdays('2026-12', FULL) });
+  shop.work('2026-12', ICHIRO, weekdays('2026-12', WORKED));
+  const before = () => about(shop.payroll('2026-12').issues.map(x => [x.level, x.message]), '前の月の勤怠');
+  shop.setCell('勤怠_202611', shop.gas.rows('勤怠_202611').findIndex(r => r['日付'].startsWith('2026-11-28')) + 1, '退勤', ''); // 前の週の土曜
+  assert.deepEqual(before(), []);
+});
+
+test('シフトを休みに変えた日の欠勤は、申請に予定の時刻が残っていても引かない', () => {
+  const planned = { plannedStart: '10:00', plannedEnd: '19:00' };
+  const { slip } = november({ shift: { 4: '休' }, work: { 4: null }, applications: [['absence', 'approved', planned]] }).payroll('2026-11');
+  assert.deepEqual([slip.absenceDays, slip.absenceDeduction], [0, 0]);
+  // シフトが出勤の日のままなら、「休みになっています」とは出さない
+  assert.deepEqual(issuesOf({ work: { 4: null }, applications: [['absence', 'approved', planned]] }),
+    [['warning', '欠勤 1 日分を基本給から引いています。会社の都合で休ませた日なら、引けません']]);
+});
+
+// ------------------------------------------------------------
+// シートの行・列
+// ------------------------------------------------------------
+
+test('シフト表: 1 日と月末の行がなければ知らせる。別の月の日付の行・知らない名前は 1 回だけ知らせる', () => {
+  const monthIssues = change => {
+    const shop = november();
+    const table = [['日付', '曜日', NAME, '試験 二郎'],
+      ...Array.from({ length: 30 }, (_, i) => [`11/${i + 1}`, '', weekdays('2026-11', FULL)[i + 1] ?? '休', '休'])];
+    change(table);
+    shop.gas.setSheet('シフト_202611', table);
+    return shop.payroll('2026-11').monthIssues.map(x => [x.level, x.message]);
+  };
+  const stranger = ['warning', 'シフト表の名前が、スタッフの氏名と一致しません: 試験 二郎'];
+  assert.deepEqual(monthIssues(() => {}), [stranger]);
+  assert.deepEqual(monthIssues(table => { table.splice(30, 1); table.splice(1, 1); }), [
+    ['error', 'シフト_202611 の A 列に、行がないか、読み取れない日付があります（「11/1」の形で書いてください）: 11/1、11/30'], stranger]);
+  assert.deepEqual(monthIssues(table => table.push(['2026-10-30', '', FULL], ['2026-10-31', '', '有給'])), [
+    ['warning', 'シフト_202611 に、別の月の日付が 2 行あります（使っていません）。A 列の日付を直してください'], stranger]);
+});
+
+test('同じ日に違う予定が 2 つあるセルは、休みとも仮とも読まない', () => {
+  const shop = november();
+  shop.gas.setSheet('シフト_202611', [['日付', '曜日', NAME], ['11/4', '', FULL], ['11/4', '', '有給']]);
+  const both = `${FULL}・有給`;
+  assert.deepEqual(shop.gas.call('readShiftSheet_', 2026, 11).shifts,
+    [{ staffId: ICHIRO, staffName: NAME, date: '2026-11-04', isOff: false, isTentative: false, parseError: both, rawCell: both }]);
+});
+
+test('件数が多いときは、はじめの 10 件と残りの数だけを書く', () => {
+  const shop = createShop();
+  const list = n => shop.gas.call('listSome_', Array.from({ length: n }, (_, i) => i + 1));
+  assert.deepEqual([list(1), list(10), list(11)], ['1', '1、2、3、4、5、6、7、8、9、10', '1、2、3、4、5、6、7、8、9、10 ほか 1 件']);
+});
+
+test('だれの分か分からない勤怠の行は、退勤だけ・氏名や日付なしでも知らせる。時刻のない行は気にしない', () => {
+  const lost = row => {
+    const shop = november();
+    shop.gas.evaluate(`(function () {
+      const sheet = getAttendanceSheet(2026, 11);
+      sheet.appendRow(toTableRow_({ headers: getHeaderRow_(sheet) }, ${JSON.stringify(row)}));
+    })()`);
+    return messages({ issues: shop.payroll('2026-11').monthIssues }).map(m => m.split(': ')[1]);
+  };
+  assert.deepEqual(lost({ date: '2026-11-07', staff_id: 'S999999', clock_out: '19:00' }), ['S999999 2026-11-07']);
+  assert.deepEqual(lost({ clock_in: '10:00', clock_out: '19:00' }), ['氏名なし 日付なし']);
+  assert.deepEqual(lost({ date: '2026-11-07', staff_id: 'S999999' }), []);
+});
+
+test('スタッフマスター・給与設定・保険料率のシートに、空の行やメモの行があっても計算できる', () => {
+  const shop = november();
+  const saved = shop.admin('payroll/rates/save', { effectiveMonth: '2026-10', health: 4.925, childSupport: 0.115, nursing: 0.81, pension: 9.15, employment: 0.5 });
+  assert.equal(saved.success, true);
+  for (const name of ['給与設定', '保険料率']) {
+    const [head, row] = shop.gas.values(name);
+    shop.gas.setSheet(name, [head, head.map(() => ''), row]);
+  }
+  shop.gas.evaluate(`getSpreadsheet().getSheetByName(SHEETS.STAFF_MASTER).getRange(6, 5).setValue('メモ')`);
+  const { monthIssues, issues, slip } = shop.payroll('2026-11');
+  assert.deepEqual([monthIssues, issues, slip.netPay], [[], [], 206806]);
+});
+
+test('対象者: 出勤の記録がまだなくても、月末の日の入社・1 日の退職なら出す', () => {
+  const listed = values => {
+    const shop = november();
+    shop.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-01-05', monthly_salary: 200000, ...values });
+    const { data } = shop.admin('payroll/month', { year: 2026, month: 11 });
+    assert.equal(data.yearMonth, '2026-11');
+    return data.items.some(x => x.slip.staffId === HANAKO);
+  };
+  assert.deepEqual(['2026-11-30', '2026-12-01'].map(hire_date => listed({ hire_date })), [true, false]);
+  assert.deepEqual(['2026-11-01', '2026-10-31'].map(retire_date => listed({ status: 'inactive', retire_date })), [true, false]);
+});
+
+// ------------------------------------------------------------
+// 決まり・保険料率・税額・歩合の登録
+// ------------------------------------------------------------
+
+test('給与計算の年月は、2020 年 1 月〜2100 年 12 月だけ', () => {
+  const shop = createShop();
+  const open = (year, month) => shop.admin('payroll/month', { year, month }).error ?? 'OK';
+  assert.deepEqual([[2020, 1], [2100, 12]].map(x => open(...x)), ['OK', 'OK']);
+  assert.deepEqual([[2019, 12], [2101, 1], [2026, 0], [2026, 13], [undefined, 11]].map(x => open(...x)), Array(5).fill('年月が不正です'));
+});
+
+test('保険料率は、範囲の端の値まで登録できる。シートの空欄や誤りは、計算に使わない', () => {
+  const rates = { effectiveMonth: '2027-04', health: 4.95, childSupport: 0.12, nursing: 0.81, pension: 9.15, employment: 0.5 };
+  const shop = november();
+  const save = more => shop.admin('payroll/rates/save', { ...rates, ...more });
+  for (const [key, min, max] of [['health', 4, 6], ['childSupport', 0.05, 0.5], ['nursing', 0.5, 1.5], ['pension', 9, 9.5], ['employment', 0.2, 0.8]]) {
+    const around = [min - 0.001, min, max, max + 0.001].map(v => Number(v.toFixed(3)));
+    assert.deepEqual(around.map(v => save({ [key]: v }).success), [false, true, true, false], key);
+  }
+  assert.equal(save({ health: 9.9 }).error, '健康保険は、本人負担分の率を 4〜6 %（小数第 3 位まで）で入力してください');
+  // 4.001 × 1000 は、計算機の中では 4001.0000000000005 になる
+  assert.equal(save({ effectiveMonth: '2026-10', health: 4.001 }).success, true);
+  assert.equal(shop.payroll('2026-11').slip.healthInsurance, 10403); // 260,000 × 4.001% = 10,402.6
+
+  const blank = november();
+  blank.addRow(TABLES.rates, { effective_date: '2026-10', health_insurance_rate: 4.925, child_support_rate: 0.115, nursing_insurance_rate: '', pension_rate: 9.15, employment_insurance_rate: 0.5 });
+  const { monthIssues, slip } = blank.payroll('2026-11');
+  assert.match(messages({ issues: monthIssues }, 'error').join(), /2026-10 分からの登録.*介護保険/);
+  assert.equal(slip.netPay, undefined);
+});
+
+test('給与設定: 上限ぎりぎりと 1 分単位の時間も登録できる。誤った行は計算に使わない', () => {
+  const shop = november();
+  // 上限は 44 時間 × 365 ÷ 7 = 137,657 分。(365 − 74) 日 × 473 分 = 137,643 分
+  assert.equal(shop.settings({ effectiveMonth: '2027-04', annualHolidays: 74, dailyMinutes: 473, prorationMethod: '' }).success, true);
+  assert.equal(shop.admin('payroll/settings').data.settings[0].prorationMethod, '');
+  shop.addRow(TABLES.settings, { effective_month: '2026-10', annual_holidays: 10, daily_work_minutes: 480, variable_hours: 'なし' });
+  const { monthIssues, slip } = shop.payroll('2026-11');
+  assert.deepEqual(messages({ issues: monthIssues }, 'error').map(m => /2026-10 分からの登録.*年間休日数/.test(m)), [true]);
+  assert.equal(slip.netPay, undefined);
+});
+
+test('歩合・税額: 前後の空白を取り、7 桁までの金額を保存する。歩合がなければシートを作らない', () => {
+  const shop = november({ tax: null });
+  const save = more => shop.admin('payroll/inputs', { year: 2026, month: 11, staffId: ICHIRO, before: shop.payroll('2026-11').inputs, ...more });
+  assert.equal(save({ incentives: [] }).success, true);
+  assert.equal(shop.gas.hasSheet('歩合_202611'), false);
+  assert.match(save({ incentives: [{ name: ' ', amount: 100 }] }).error, /項目名/);
+  assert.match(save({ incentives: [{ name: '店販', amount: 10000000 }] }).error, /店販は、1 円単位の数字/);
+  assert.equal(save({ incentives: [{ name: ' 店販 ', amount: 9999999 }] }).success, true);
+  assert.deepEqual(shop.payroll('2026-11').inputs.incentives, [{ name: '店販', amount: 9999999 }]);
+  const tax = { incomeTax: 1000, residentTax: 2000 };
+  assert.match(save({ ...tax, yearEndAdjustment: -10000000 }).error, /年末調整の過不足は、1 円単位の数字/);
+  assert.equal(save({ ...tax, yearEndAdjustment: -9999999 }).success, true);
+  assert.equal(shop.payroll('2026-11').slip.yearEndAdjustment, -9999999);
+});
+
+test('登録した行には、だれの分か・いつ・だれが変えたかが残る', () => {
+  const shop = november();
+  shop.tax('2026-11', ICHIRO, 5000, 10000, { incentives: [{ name: '店販', amount: 1000 }] });
+  shop.admin('payroll/rates/save', { effectiveMonth: '2027-04', health: 4.95, childSupport: 0.12, nursing: 0.81, pension: 9.15, employment: 0.5 });
+  shop.admin('staff/update', { staffId: ICHIRO, monthlySalary: 270000, payFromMonth: '2026-12' });
+  const first = name => shop.gas.rows(name)[0];
+  assert.deepEqual([first('税額_202611')['氏名'], first('歩合_202611')['氏名'], first('給与条件の履歴')['氏名']], [NAME, NAME, NAME]);
+  for (const name of ['給与設定', '保険料率', '給与条件の履歴']) assert.equal(first(name)['更新者'], '管理 花', name);
+  for (const name of ['税額_202611', '給与設定', '保険料率', '給与条件の履歴']) assert.ok(first(name)['更新日時'], name);
+});
+
+test('読み取れない月給を正しく直すだけなら、何月分からかを聞かず、前の月もその額で計算する', () => {
+  const shop = november();
+  shop.setStaff(ICHIRO, { monthly_salary: '26万円' });
+  assert.equal(shop.admin('staff/update', { staffId: ICHIRO, monthlySalary: 260000 }).success, true);
+  assert.deepEqual(shop.gas.rows('給与条件の履歴'), []);
+  assert.equal(shop.payroll('2026-11').slip.netPay, 206806);
+});
+
+// ------------------------------------------------------------
+// 確定した後
+// ------------------------------------------------------------
+
+test('確定した後に内容が変われば、今計算した額を知らせる。計算できなければ、そう知らせる', () => {
+  const shop = november();
+  assert.match(shop.admin('payroll/finalize', { year: 2026, month: 11, payDate: '2026-12-25' }).error, /確定する人と支払日/);
+  assert.equal(shop.finalize('2026-11').success, true);
+  const changed = () => {
+    const { issues, slip } = shop.payroll('2026-11');
+    assert.equal(slip.netPay, 206806); // 確定した額はそのまま
+    return issues.map(x => [x.level, x.message]);
+  };
+  assert.deepEqual(changed(), []);
+  shop.setCell('税額_202611', 1, '所得税', 6000);
+  assert.deepEqual(changed(), [['warning', '確定した後に、勤怠・月給・税額などが変わっています。今計算すると差引支給額は 205,806 円です']]);
+  shop.setStaff(ICHIRO, { monthly_salary: '' });
+  assert.deepEqual(changed(), [['warning', '確定した後に、勤怠・月給・税額などが変わっています。今計算すると差引支給額は計算できません']]);
+});
+
+test('管理者は、選んだ人の給与明細を開ける。確定前なら空', () => {
+  const shop = november();
+  const slip = () => shop.admin('payroll/payslip', { year: 2026, month: 11, staffId: ICHIRO }).data.slip;
+  assert.equal(slip(), null);
+  shop.finalize('2026-11');
+  assert.deepEqual([slip().staffId, slip().netPay], [ICHIRO, 206806]);
+});
