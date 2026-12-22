@@ -58,7 +58,7 @@ GitHub の本リポジトリ → **Settings → Secrets and variables → Action
 2. `clasp push` でスクリプトが Apps Script に反映される
    （メニュー関数「出勤簿を再生成」等は即座に最新コードを使用）
 3. CI が `clasp deployments` を読み、**@HEAD を除く全 versioned デプロイ**を
-   既存 ID のまま再デプロイ（**URL は変わらない**）
+   既存 ID のまま再デプロイ（**URL は変わらない**）。1 つも見つからないときは失敗にして知らせる
 4. フロント側からの POST（打刻 等）は次回呼び出しから最新コードで動作する
 
 ---
@@ -70,7 +70,7 @@ GitHub の本リポジトリ → **Settings → Secrets and variables → Action
 | ワークフロー | 反映するもの |
 | --- | --- |
 | `Deploy GAS (Apps Script)` | サーバー（`gas/`）。`gas/` か `tests/gas/` などが変わったときだけ動く |
-| `Deploy to GitHub Pages` | 画面（`frontend/`） |
+| `Deploy to GitHub Pages` | 画面（`frontend/`）。こちらも、サーバーの自動テストに失敗したら反映しない |
 
 画面とサーバーは別々に反映されます。**サーバーのほうだけが赤のときは、画面だけが新しくなり、給与計算などが動きません。**
 原因を直してから、Actions の `Deploy GAS (Apps Script)` →「Run workflow」で、もう一度実行してください。
@@ -95,6 +95,11 @@ GitHub の本リポジトリ → **Settings → Secrets and variables → Action
   `~/.clasprc.json` の中身で `CLASPRC_JSON` Secret を更新。
 - そもそも `.clasp.json` の `scriptId` が違う → Apps Script URL の
   `/d/<scriptId>/edit` の部分が `scriptId`。
+
+### 「デプロイの一覧を取得できませんでした」「番号付きのウェブアプリのデプロイが見つかりませんでした」で失敗する
+- コードは Apps Script に届いているが、画面が使うウェブアプリは古いコードのまま。
+- 一覧を取得できないのは一時的なことが多いので、Actions の「Run workflow」でもう一度実行する。
+- 番号付きのデプロイがないときは、Apps Script の「デプロイ → デプロイを管理」で、ウェブアプリのデプロイがあるかを確かめる。
 
 ### Web App URL が変わってしまった
 - CI は既存デプロイを `--deploymentId` で in-place 更新するため URL は不変。

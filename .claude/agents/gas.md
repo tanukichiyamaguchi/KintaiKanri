@@ -33,7 +33,7 @@
 ## APIルーティング構造
 
 `gas/Code.gs` の `handleRequest` が `action` で振り分ける（例: `auth`、`clock`、`attendance/bulk-save`、`payroll/month`）。
-管理者だけの操作は `ADMIN_ACTIONS` に入れる。入れ忘れると、ログインなしで呼べてしまう。
+管理者だけの操作は、必ず `ADMIN_ACTIONS` に入れる（管理者のログインかどうかを、ここで確かめる）。
 
 ## GAS固有の注意点
 

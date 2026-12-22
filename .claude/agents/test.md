@@ -13,15 +13,19 @@ node --test tests/gas/*.test.mjs   # リポジトリ直下で実行
 
 | ファイル | 内容 |
 |---------|------|
-| `payroll.test.mjs` | 給与計算（残業・深夜・休日・歩合・控除・保険料・端数・確定） |
-| `attendance.test.mjs` | 勤怠（打刻・一括保存・出勤簿・申請・提出） |
-| `leave.test.mjs` | 有給（付与・時効・数え直し・シフト表の「有給」） |
-| `flow.test.mjs` | ログイン・権限と、画面からの一連の操作 |
+| `payroll*.test.mjs` | 給与計算（金額 `amounts`・境目 `edges`・書き間違いや登録もれの守り `guards`・登録と確定 `records`） |
+| `attendance*.test.mjs` | 打刻と出勤簿の保存（細かい場合 `save`）・出勤簿シート（`log`） |
+| `submission.test.mjs` / `shift-request.test.mjs` | 申請・月次提出・希望休と、その審査 |
+| `leave*.test.mjs` | 有給（日数 `balance`・後からの変更と失敗 `changes`・シートに残る記録 `records`・別に書いた計算との突き合わせ `model`） |
+| `shift.test.mjs` | シフト表の読み取りと、シフト表の「有給」の自動の登録 |
+| `accounts.test.mjs` | 登録・ログイン・権限・入力の確かめ方 |
+| `headers.test.mjs` | シートの見出しが変えられたときに、計算を止めて知らせること |
+| `flow.test.mjs` | 画面からの一連の操作 |
 | `shop.mjs` | テスト用のお店（架空のスタッフ・シフト・勤怠を用意する関数） |
 | `harness.mjs` / `gas-mock.js` | 模擬の Apps Script 環境 |
 
 プルリクエストごとに GitHub Actions（`test.yml`）で実行されます。
-本番への反映（`deploy-gas.yml`）でも最初に実行され、1 つでも失敗したら反映されません。
+本番への反映（`deploy-gas.yml`・`deploy.yml`）でも最初に実行され、1 つでも失敗したら反映されません。
 
 画面（`frontend/`）の自動テストはまだありません。`npm run lint` と `npm run build` で確認します。
 
