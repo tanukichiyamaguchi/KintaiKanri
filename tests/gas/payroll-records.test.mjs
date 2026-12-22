@@ -360,6 +360,28 @@ test('給与設定: 適用開始月ごとに別の行で残り、前の月は前
   assert.equal(shop.payroll('2026-12').slip.hourlyRate, 1625); // 260,000 × 12 ÷（240 日 × 8 時間）
 });
 
+test('給与設定: 1 日の所定労働時間を変えた月の最初の週は、前の月の日を、前の月の決まりで数える', () => {
+  // 11/29（日）〜12/5（土）の予定: 「有給」とだけ書いた日 + 8 時間 × 4 日 + 6 時間
+  const december = settings => {
+    const shop = createShop({ now: '2027-01-10 12:00', settings: null });
+    settings.forEach(x => assert.equal(shop.settings(x).success, true));
+    shop.shift('2026-11', { '試験 一郎': { 29: '有給', 30: '10:00-19:00' } });
+    shop.paidLeave(ICHIRO, '2026-11-29');
+    shop.work('2026-11', ICHIRO, { 30: ['10:00', '19:00'] });
+    shop.shift('2026-12', { '試験 一郎': { 1: '10:00-19:00', 2: '10:00-19:00', 3: '10:00-19:00', 4: '休', 5: '10:00-16:45' } });
+    shop.work('2026-12', ICHIRO, { 1: ['10:00', '19:00'], 2: ['10:00', '19:00'], 3: ['10:00', '19:00'], 5: ['10:00', '16:45'] });
+    return shop;
+  };
+  const extraOf = settings => december(settings).payroll('2026-12').slip.extraMinutes;
+  const [six, eight] = [{ dailyMinutes: 360 }, { effectiveMonth: '2026-12', dailyMinutes: 480 }];
+  assert.equal(extraOf([six, eight]), 0); // 有給の日は 6 時間。合わせてちょうど 44 時間
+  assert.equal(extraOf([eight]), 120); // 11 月分の決まりがなければ、12 月分の決まりで数える
+  // 11 月分の決まりに誤りがあれば、どう数えるか分からないので確定できない
+  const broken = december([eight]);
+  broken.addRow(TABLES.settings, { effective_month: '2026-10', annual_holidays: 10, daily_work_minutes: 480, variable_hours: 'なし' });
+  assert.match(messages({ issues: broken.payroll('2026-12').monthIssues }, 'error').join(), /2026-10 分からの登録.*年間休日数/);
+});
+
 test('給与計算の決まり・保険料率・確定の取り消し: 画面を開いた後に内容が変わっていたら、上書きしないで知らせる', () => {
   const shop = november();
   const opened = () => shop.admin('payroll/settings').data;

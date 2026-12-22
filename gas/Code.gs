@@ -5651,10 +5651,9 @@ function attendanceLogSheetName_(name, yearMonth) {
  */
 function buildAttendanceLog_(src, staff) {
   const settings = src.settings;
-  const dailyMinutes = settings ? settings.dailyMinutes : DAILY_LIMIT_MINUTES;
   const variableHours = !!settings && settings.variableHours;
   const allDays = buildWorkDays_(src, staff);
-  classifyWorkDays_(allDays, dailyMinutes, variableHours);
+  classifyWorkDays_(allDays, variableHours);
 
   // 時間は「1 日 = 1」の数値で書き、[h]:mm の書式で表示する
   //（「176:00」のような文字列で書くと、シートが時刻に変えて 24 時間で繰り返してしまうため）

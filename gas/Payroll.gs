@@ -236,8 +236,9 @@ function loadPayrollSource_(year, month) {
   const previous = readTable_(attendanceSheetName_(prev[0], prev[1]), ATTENDANCE_COLUMNS_USED);
   const saved = readPayrollSettings_();
   const settings = pickByMonth_(saved.rows, ym);
+  const previousSettings = pickByMonth_(saved.rows, previousYearMonth_(ym)) || settings;
   const settingsError = saved.problem || (settings
-    ? withMonth_(payrollSettingsError_(settings), settings)
+    ? withMonth_(payrollSettingsError_(settings), settings) || withMonth_(payrollSettingsError_(previousSettings), previousSettings)
     : '年間休日数などの「給与計算の決まり」が登録されていないため、金額を計算できません（設定）');
   return {
     year: year,
@@ -257,6 +258,7 @@ function loadPayrollSource_(year, month) {
     applications: readTable_(SHEETS.APPLICATIONS, APPLICATION_COLUMNS_USED),
     leaves: readTable_(SHEETS.PAID_LEAVE, PAID_LEAVE_COLUMNS_USED),
     settings: settingsError ? null : settings,
+    previousSettings: settingsError ? null : previousSettings,
     settingsError: settingsError,
   };
 }
@@ -294,6 +296,7 @@ function buildWorkDays_(src, staff) {
   });
   const hired = toYmdString_(staff.hire_date);
   const retired = toYmdString_(staff.retire_date);
+  const dailyMinutesOf = function (settings) { return settings ? settings.dailyMinutes : DAILY_LIMIT_MINUTES; };
 
   const days = [];
   const firstWeekday = new Date(src.year, src.month - 1, 1).getDay();
@@ -311,6 +314,7 @@ function buildWorkDays_(src, staff) {
       weekday: d.getDay(),
       week: Math.floor((n - 1 + firstWeekday) / 7), // 日曜から土曜までを 1 つとする週の番号
       inMonth: n >= 1,
+      dailyMinutes: dailyMinutesOf(n >= 1 ? src.settings : src.previousSettings), // その日の「1 日の所定労働時間」
       past: date < src.today,
       employed: !(hired && date < hired) && !(retired && date > retired),
       duplicated: rows.length > 1,
@@ -346,7 +350,7 @@ function buildWorkDays_(src, staff) {
  *    所定とみなす（超えた分は基本給に含まれず、残業になる）
  * days は buildWorkDays_ の結果（日曜始まり）。
  */
-function classifyWorkDays_(days, dailyMinutes, variableHours) {
+function classifyWorkDays_(days, variableHours) {
   let workedInWeek = 0;
   days.forEach(function (d) {
     if (d.weekday === 0) workedInWeek = 0;
@@ -388,7 +392,7 @@ function classifyWorkDays_(days, dailyMinutes, variableHours) {
     const plan = d.planned || (absentWork ? d.absencePlan : null);
     if (!d.employed || d.legalHoliday) d.contract = 0;
     else if (plan) d.contract = variableHours ? plan.minutes : Math.min(plan.minutes, DAILY_LIMIT_MINUTES);
-    else if (d.paidLeave || absentWork) d.contract = dailyMinutes;
+    else if (d.paidLeave || absentWork) d.contract = d.dailyMinutes;
     // シフトが分からない日は、残業でない時間をすべて所定とみなす
     else d.contract = d.shiftReadable ? 0 : d.workMinutes - d.overtime;
   });
@@ -745,9 +749,8 @@ function calculatePayroll_(src, staff) {
   // --- 時間の集計 ---
   const settings = src.settings;
   const variableHours = !!settings && settings.variableHours;
-  const dailyMinutes = settings ? settings.dailyMinutes : DAILY_LIMIT_MINUTES;
   const allDays = buildWorkDays_(src, staff);
-  classifyWorkDays_(allDays, dailyMinutes, variableHours);
+  classifyWorkDays_(allDays, variableHours);
   const days = allDays.filter(function (d) { return d.inMonth; });
   allDays.forEach(function (d) { d.judged = judgeWorkDay_(d); });
   const judged = days.map(function (d) { return d.judged; });
@@ -864,7 +867,7 @@ function calculatePayroll_(src, staff) {
       employedDays: employedDays,
     }, settings, src.rates, input, days.length));
     if (slip.netPay < 0) error('差引支給額がマイナスです。このアプリでは確定できないので、社会保険労務士に確認してください');
-    const workedPay = floorYen_(terms.monthlySalary * 12 * (time.plannedMinutes - time.absenceMinutes), (365 - settings.annualHolidays) * dailyMinutes);
+    const workedPay = floorYen_(terms.monthlySalary * 12 * (time.plannedMinutes - time.absenceMinutes), (365 - settings.annualHolidays) * settings.dailyMinutes);
     if (time.absenceMinutes * 2 >= time.plannedMinutes && slip.baseSalary - slip.absenceDeduction < workedPay) {
       warning('欠勤が半分以上あり、欠勤を引いた後の基本給が、出勤した時間の賃金（' + formatYen_(workedPay)
         + ' 円）より少なくなっています。払い方を就業規則か社会保険労務士に確認してください');
