@@ -110,6 +110,49 @@ test('申請・有給の状態がシートで空欄でも、審査待ちとし�
   }
 });
 
+test('申請・有給・希望休・月次提出の状態に、決まった書き方でない文字があれば、審査待ちとして画面に出し、そこで審査してもらう', () => {
+  const shop = createShop({ now: '2026-12-05 12:00' });
+  shop.shift('2026-11', { [NAME]: { 4: '10:00-19:00' } });
+  shop.work('2026-11', ICHIRO, { 4: ['10:00', '19:00'] });
+  shop.application(ICHIRO, '2026-11-04', 'overtime', 'approved');
+  shop.paidLeave(ICHIRO, '2026-11-05', 'approved');
+  shop.approveMonth(ICHIRO, '2026-11');
+  const target = { staffId: ICHIRO, targetYearMonth: '2027-02' };
+  assert.equal(shop.staff('shift-requests/submit', { ...target, offDays: [{ date: '2027-02-03', status: 'pending' }] }).success, true);
+  const sheets = ['勤怠申請', '有給休暇', '希望休申請', '月次提出'];
+  for (const sheet of sheets) shop.setCell(sheet, 1, 'ステータス', '承認済み'); // シートに書く言葉は「承認」
+
+  const lists = () => [
+    shop.admin('applications/list', undefined, { status: 'pending' }).data,
+    shop.staff('applications/list', undefined, { staffId: ICHIRO }).data,
+    shop.admin('paid-leave/all').data,
+    shop.staff('paid-leave/balance', undefined, { staffId: ICHIRO }).data.history,
+    shop.staff('shift-requests/list', undefined, { staffId: ICHIRO }).data[0].offDays,
+    shop.admin('submissions/list', undefined, { status: 'submitted' }).data,
+  ].map(rows => rows.map(r => r.status).join());
+  assert.deepEqual(lists(), ['pending', 'pending', 'pending', 'pending', 'pending', 'submitted']);
+  assert.equal(shop.staff('submissions/status', undefined, { staffId: ICHIRO, yearMonth: '2026-11' }).data.status, 'submitted');
+  const counts = () => {
+    const { pendingApplications, pendingPaidLeave, pendingShiftRequests, pendingSubmissions } = shop.admin('dashboard/summary').data.counts;
+    return [pendingApplications, pendingPaidLeave, pendingShiftRequests, pendingSubmissions];
+  };
+  assert.deepEqual(counts(), [1, 1, 1, 1]);
+  const errors = () => messages(shop.payroll('2026-11'), 'error').map(m => m.split(/[:（]/)[0]);
+  assert.deepEqual(errors().filter(m => /承認/.test(m)), ['出勤簿がまだ承認されていません', '承認待ちの申請があります']);
+
+  const [app] = shop.admin('applications/list').data;
+  const [leave] = shop.admin('paid-leave/all').data;
+  for (const [action, body] of [
+    ['applications/approve', { id: app.id, seenStatus: 'pending' }],
+    ['paid-leave/update', { requestId: leave.id, status: 'rejected', seenStatus: 'pending' }],
+    ['shift-requests/review-day', { ...target, date: '2027-02-03', status: 'approved', seenStatus: 'pending' }],
+    ['submissions/approve', { staffId: ICHIRO, yearMonth: '2026-11', seenStatus: 'submitted' }],
+  ]) assert.deepEqual([action, shop.admin(action, body).error], [action, undefined]);
+  assert.deepEqual(sheets.map(sheet => shop.gas.rows(sheet).map(r => r['ステータス']).join()), ['承認', '却下', '承認', '承認']);
+  assert.deepEqual(counts(), [0, 0, 0, 0]);
+  assert.deepEqual(errors().filter(m => /承認/.test(m)), []);
+});
+
 test('提出: 予定が分からない月は、最後の日が終わるまで提出できない', () => {
   const problem = (now, { shift, ...staff } = {}) => {
     const shop = createShop({ now });

@@ -32,10 +32,7 @@ const hiredOn = (hire_date, paid_leave_balance = 0) => {
 test('有給の申請: 残日数から承認待ちの分を引いて、足りなければ受け付けない。ほかの人の分は関係ない', () => {
   const shop = twoPeople(2, 1);
   const request = (staffId, leaveDate) => shop.staff('paid-leave/request', { staffId, leaveDate });
-  const state = staffId => {
-    const { balance, pending } = shop.staff('paid-leave/balance', undefined, { staffId }).data;
-    return [balance, pending];
-  };
+  const state = staffId => [detail(shop, staffId).paidLeaveBalance, shop.staff('paid-leave/balance', undefined, { staffId }).data.pending];
   shop.paidLeave(ICHIRO, '2026-12-21'); // 承認済み（残日数からは引いてある）
   assert.equal(request(HANAKO, '2026-12-24').success, true);
   assert.equal(request(ICHIRO, '2026-12-24').success, true);
@@ -120,7 +117,7 @@ test('有給の日に出勤した人の有給は、管理者が取り消せる�
   assert.match(shop.admin('paid-leave/update', { requestId, status: 'approved' }).error, /出勤の記録/);
 });
 
-test('有給の画面: 残日数・承認待ち・次の付与は、本人の分だけで計算する。却下された日は、もう一度申請できる', () => {
+test('有給の画面: 残日数・承認待ち・次の付与は、その人の分だけで計算する。却下された日は、もう一度申請できる', () => {
   const shop = createShop({ now: '2026-12-10 12:00' });
   shop.setStaff(ICHIRO, { hire_date: '2026-01-14', paid_leave_balance: 0 });
   shop.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-09-01', paid_leave_balance: 2 });
@@ -132,7 +129,7 @@ test('有給の画面: 残日数・承認待ち・次の付与は、本人の分
   const rows = () => shop.admin('paid-leave/overview').data.map(r => [r.staffId, r.balance, r.pending, r.available, r.nextGrant.date]);
   assert.deepEqual(rows(), [[ICHIRO, 10, 1, 9, '2027-07-14'], [HANAKO, 2, 1, 1, '2027-03-01']]);
   const mine = staffId => shop.staff('paid-leave/balance', undefined, { staffId }).data;
-  assert.deepEqual([ICHIRO, HANAKO].map(id => [mine(id).balance, mine(id).pending, mine(id).history.length]), [[10, 1, 3], [2, 1, 1]]);
+  assert.deepEqual([ICHIRO, HANAKO].map(id => [mine(id).pending, mine(id).history.length]), [[1, 3], [1, 1]]);
   assert.equal(shop.staff('paid-leave/request', { staffId: ICHIRO, leaveDate: '2026-12-25' }).success, true);
   assert.match(shop.staff('paid-leave/request', { staffId: ICHIRO, leaveDate: '2026-12-01' }).error, /すでに有給を申請/);
   assert.equal(mine(ICHIRO).pending, 2);
@@ -238,11 +235,14 @@ test('「開始」だけが残っている人（付与の記録がない人）�
 test('有給の付与・シフト表の反映は、ほかの処理と重なったら行わない（二重に付けない）', () => {
   const shop = leaveShop('2026-12-10 12:00');
   shop.shift('2026-12', { [NAME]: { 24: '有給' } });
+  const mine = () => {
+    const { history } = shop.staff('paid-leave/balance', undefined, { staffId: ICHIRO }).data;
+    return [shop.gas.rows('スタッフマスター')[0]['有給残日数'], history.map(h => h.leaveDate)];
+  };
   shop.gas.host.lockBusy = true;
-  assert.equal(shop.staff('paid-leave/balance', undefined, { staffId: ICHIRO }).data.balance, 0);
+  assert.deepEqual(mine(), [0, []]);
   shop.gas.host.lockBusy = false;
-  const { history, balance: left } = shop.staff('paid-leave/balance', undefined, { staffId: ICHIRO }).data;
-  assert.deepEqual([left, history.map(h => h.leaveDate)], [9, ['2026-12-24']]);
+  assert.deepEqual(mine(), [9, ['2026-12-24']]);
 });
 
 test('次の付与: まだ来ていない、いちばん近い付与日と日数を出す', () => {

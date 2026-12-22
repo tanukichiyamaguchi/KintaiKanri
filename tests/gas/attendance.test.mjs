@@ -1,7 +1,7 @@
 // 打刻・出勤簿の保存・出勤簿シートのテスト。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createShop, normalNovember, weekdays, ICHIRO, HANAKO } from './shop.mjs';
+import { createShop, normalNovember, november, weekdays, messages, hasMessage, ICHIRO, HANAKO } from './shop.mjs';
 
 const clock = (shop, type, timestamp) => shop.staff('clock', { staffId: ICHIRO, type, timestamp });
 const save = (shop, rows, more = {}) => shop.staff('attendance/bulk-save', { staffId: ICHIRO, year: 2026, month: 12, rows, ...more });
@@ -305,4 +305,29 @@ test('スタッフの一覧と勤怠は、ほかの人のものと混ざらな�
   shop.work('2026-11', HANAKO, { 4: ['09:00', '18:00'] });
   const get = staffId => shop.staff('attendance', undefined, { staffId, year: 2026, month: 11 }).data;
   assert.deepEqual(get(HANAKO).map(r => [r.staffId, r.date]), [[HANAKO, '2026-11-04']]);
+});
+
+test('同じ日の同じ種類の申請は、1 件しか承認できない。シートで 2 件とも承認にしてある日は、給与を確定できない', () => {
+  const shop = november({ work: { 4: ['11:00', '19:00', 45] }, tax: null });
+  shop.gas.setSheet('月次提出', shop.gas.values('月次提出').slice(0, 1)); // 出し直せるように、提出の前に戻す
+  const apply = reasonType => shop.staff('applications/create', {
+    staffId: ICHIRO, date: '2026-11-04', type: 'late_arrival', reason: '電車の遅れ',
+    details: { reasonType, plannedStart: '10:00', plannedEnd: '19:00', actualStart: '11:00', actualEnd: '19:00' },
+  }).data.id;
+  const review = (id, action) => shop.admin(`applications/${action}`, { id, rejectionReason: '理由区分を直してください' });
+  const wrong = apply('personal');
+  assert.equal(review(wrong, 'reject').success, true);
+  const right = apply('company');
+  assert.equal(review(right, 'approve').success, true);
+  assert.match(review(wrong, 'approve').error, /同じ日の同じ種類の申請が、すでに承認されています/);
+  assert.equal(shop.payroll('2026-11').slip.lateEarlyDeduction, 0); // 会社都合なので引かない
+  // 承認するほうを替えられる
+  assert.equal(review(right, 'reject').success, true);
+  assert.equal(review(wrong, 'approve').success, true);
+  assert.equal(shop.payroll('2026-11').slip.lateEarlyMinutes, 45);
+  assert.ok(!messages(shop.payroll('2026-11')).some(m => m.includes('2 件以上')));
+  // シートで直接、2 件とも承認にした
+  const rows = shop.gas.rows('勤怠申請');
+  shop.setCell('勤怠申請', rows.findIndex(r => r.ID === right) + 1, 'ステータス', '承認');
+  hasMessage(shop.payroll('2026-11'), '同じ種類の申請が 2 件以上承認されています', 'error');
 });

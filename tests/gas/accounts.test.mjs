@@ -299,6 +299,34 @@ test('スタッフ情報: 開いて、そのまま保存しても何も変わら
   assert.deepEqual([slip.transportation, slip.standardMonthly, slip.nursingInsurance > 0, slip.employmentInsurance > 0], [8000, 200000, true, true]);
 });
 
+test('スタッフ情報の保存: 画面を開いた後に、ほかの画面で同じ項目が変わっていたら、上書きしないで知らせる', () => {
+  const shop = createShop();
+  const detail = () => shop.admin('staff/detail', undefined, { staffId: ICHIRO }).data;
+  const save = body => shop.admin('staff/update', { staffId: ICHIRO, payFromMonth: '2026-12', ...body });
+  const changes = { // 項目: [ほかの画面で保存した値, 開いたままの画面で入れた値]
+    name: ['試験 一朗', '試験 市郎'], email: ['a@example.com', 'b@example.com'], monthlySalary: [270000, 280000], transportation: [5000, 6000],
+    standardMonthly: [280000, 300000], employmentEnrollment: ['未加入', '未加入'], hireDate: ['2026-09-01', '2026-10-01'], birthDate: ['1996-04-10', '1997-04-10'],
+    retireDate: ['2027-01-31', '2027-02-28'], status: ['inactive', 'inactive'],
+  };
+  const labels = ['氏名', 'メールアドレス', '月給', '交通費', '標準報酬月額', null, '入社日', '生年月日', '退職日', null];
+  Object.entries(changes).forEach(([key, [other, mine]], i) => {
+    const before = { [key]: detail()[key] };
+    const more = key === 'hireDate' ? { leaveCheckedFor: other, paidLeaveBalance: 0 } : {};
+    const first = save({ [key]: other, before, ...more });
+    assert.equal(first.success, true, `${key}: ${first.error}`);
+    assert.equal(save({ [key]: other, before }).success, true, key); // 返事が届かずに、同じ内容を送り直したとき
+    const late = save({ [key]: mine, before });
+    if (labels[i]) assert.equal(late.error, labels[i] + 'が、画面を開いた後に変わっています。画面を開き直してから、もう一度変更してください');
+    else assert.equal(late.success, true, key); // 同じ値への変更なら、ぶつからない
+    assert.equal(String(detail()[key]), String(other), key);
+  });
+  // 別の項目を変えるだけなら、ほかの画面の変更があっても保存できる
+  assert.equal(save({ transportation: 7000, before: { transportation: 5000 } }).success, true);
+  assert.deepEqual([detail().transportation, detail().monthlySalary], [7000, 270000]);
+  // before を送らない前の版の画面
+  assert.equal(save({ transportation: 8000 }).success, true);
+});
+
 test('スタッフ情報の保存: いない人・空のメールアドレスは断る。未登録に戻せる項目・まだ決まっていない項目は、空のまま保存できる', () => {
   const shop = createShop({ now: '2026-12-10 12:00' });
   shop.addStaff({ ...hanako, hire_date: '', standard_monthly: 200000, monthly_salary: 200000, paid_leave_balance: '3日' });

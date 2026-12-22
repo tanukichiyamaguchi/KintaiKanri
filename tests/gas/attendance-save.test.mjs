@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createShop, normalNovember, weekdays, ICHIRO, HANAKO } from './shop.mjs';
+import { failEverywhere } from './faults.mjs';
 
 const NAME = '試験 一郎';
 const clock = (shop, type, timestamp) => shop.staff('clock', { staffId: ICHIRO, type, timestamp });
@@ -460,21 +461,21 @@ test('ロックを持っている間は、出勤簿シートの作り直しも�
   check('メール', () => shop.admin('shift-requests/review-day', { ...february, date: '2027-02-01', status: 'approved', reviewedBy: '管理 花' }));
 });
 
-test('保存の途中で失敗しても、書き込みが済んだ分は、出勤簿シートに反映する', () => {
+test('保存の途中で書き込みに失敗したら、勤怠も編集履歴も元に戻し、もう一度保存できる', () => {
   const shop = createShop();
-  const total = () => Math.round(shop.gas.values('出勤簿_試験 一郎_2026-12')[11][8] * 1440); // 12/9 の総労働時間
-  const at = clockOut => adminSave(shop, [{ date: '2026-12-09', clockIn: '10:00', clockOut }]);
-  at('19:00');
-  shop.gas.call('attendanceLogRebuildTrigger');
-  assert.equal(total(), 480);
-  shop.gas.evaluate(`appendRows_ = (function (original) {
-    return function (sheet, rows) {
-      if (sheet.getName() === '編集履歴') throw new Error('サーバーが混み合っています');
-      return original(sheet, rows);
-    };
-  })(appendRows_)`);
-  assert.equal(at('18:50').success, false);
-  assert.equal(dayOf(shop, 9)['退勤'], '2026-12-09 18:50');
-  shop.gas.call('attendanceLogRebuildTrigger');
-  assert.equal(total(), 470);
+  shop.addStaff(hanako);
+  shop.work('2026-12', ICHIRO, { 7: ['10:00', '19:00', 60, '1/2'], 8: ['10:00', '19:00'], 9: ['10:00', '19:00'] });
+  shop.work('2026-12', HANAKO, { 1: ['10:00', '19:00'], 8: ['11:00', '20:00'] });
+  adminSave(shop, [{ date: '2026-12-07', clockIn: '10:00', clockOut: '19:30', remarks: '1/2' }]); // 前の編集履歴
+  shop.now('2026-12-10 12:01');
+  const list = sheet => shop.gas.rows(sheet).filter(r => r['日付']).map(r => JSON.stringify(r)).sort();
+  // 7 日の退勤と備考、8 日の消し込み、1 日・2 日の追加をまとめて保存する
+  const { errors } = failEverywhere(shop, () => adminSave(shop, [
+    { date: '2026-12-01', clockIn: '10:00', clockOut: '19:00' }, { date: '2026-12-02', clockIn: '10:00', clockOut: '18:00' },
+    { date: '2026-12-07', clockIn: '10:00', clockOut: '20:00', remarks: '3/4' }, { date: '2026-12-08', ...EMPTY },
+  ]), () => [JSON.stringify([list('勤怠_202612'), list('編集履歴')])]);
+  assert.ok(errors.includes('勤怠を保存できなかったため、元に戻しました。少し待ってから、もう一度お試しください'), errors.join('\n'));
+  assert.deepEqual([1, 2, 7, 8, 9].map(d => dayOf(shop, d)['退勤'].slice(11)), ['19:00', '18:00', '20:00', '', '19:00']);
+  // 1 日・2 日・8 日は出勤・退勤・休憩、7 日は退勤・備考。それと、前の編集の 2 件
+  assert.equal(history(shop).filter(r => r['編集者'] === '管理 花').length, 3 * 3 + 2 + 2);
 });

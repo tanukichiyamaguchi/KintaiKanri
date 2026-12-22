@@ -179,6 +179,18 @@ test('希望休: 備考と却下の理由は、入力した文字のまま残る
   ]);
 });
 
+test('希望休: 却下された日が残っていても、最後に出した備考を出す（備考を消したら、空のまま）', () => {
+  const shop = createShop({ now: '2026-12-05 12:00' });
+  const remarks = () => shop.staff('shift-requests/list', undefined, { staffId: ICHIRO }).data.map(r => r.remarks).join();
+  assert.equal(request(shop, ['10'], { remarks: '家の用事' }).success, true);
+  assert.equal(review(shop, '10', 'rejected', { rejectionReason: '人が足りない' }).success, true);
+  assert.equal(remarks(), '家の用事'); // 却下された日しかなければ、そのときの備考
+  assert.equal(request(shop, ['17'], { remarks: '歯医者（午後）' }).success, true);
+  assert.equal(remarks(), '歯医者（午後）');
+  assert.equal(request(shop, ['17'], { remarks: '' }).success, true);
+  assert.equal(remarks(), '');
+});
+
 test('希望休: 却下された日を出し直すと、前の審査の記録（理由・日時・審査した人）は消える。ほかの行の記録は変わらない', () => {
   const shop = createShop({ now: '2026-12-05 12:00' });
   assert.equal(request(shop, ['01', '02', '03']).success, true);

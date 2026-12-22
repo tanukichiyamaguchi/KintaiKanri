@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createShop, weekdays, ICHIRO, HANAKO } from './shop.mjs';
+import { failEverywhere } from './faults.mjs';
 
 const NAME = '試験 一郎';
 const HANAKO_NAME = '見本 花子';
@@ -405,12 +406,12 @@ test('有給の記録: 承認した日時・備考を書き、却下すると承
   ]);
 });
 
-test('スタッフの画面への有給の返事には、残日数のほかの日数を入れない', () => {
+test('スタッフの画面への有給の返事には、残日数・申請できる残り・次の付与を入れない', () => {
   const shop = tenDaysShop();
   request(shop, '2026-12-25');
   const { data } = shop.staff('paid-leave/balance', undefined, { staffId: ICHIRO });
-  assert.deepEqual(Object.keys(data).sort(), ['balance', 'history', 'notice', 'pending']);
-  assert.deepEqual([data.balance, data.pending], [10, 1]);
+  assert.deepEqual(Object.keys(data).sort(), ['history', 'notice', 'pending']);
+  assert.deepEqual([data.notice, data.pending], [null, 1]);
 });
 
 // ---- シフト表の「有給」 ----
@@ -620,79 +621,15 @@ test('ホーム: 有給の数え直しが必要な人数を返し、今日の勤
 
 // ---- 書き込みの失敗 ----
 
-/** シートの読み書きを数えて、failAt 回目から times 回だけ失敗させる。Google 側の一時的なエラーの代わり。 */
-const FAULTS = `
-  var __fault = { count: 0, failAt: 0, times: 0 };
-  (function () {
-    const wrap = function (target, name) {
-      const original = target[name];
-      target[name] = function () {
-        const n = ++__fault.count - __fault.failAt;
-        if (n >= 0 && n < __fault.times) throw new Error('サービスに接続できなくなりました: スプレッドシート');
-        return original.apply(this, arguments);
-      };
-    };
-    const sheet = __book.getSheets()[0];
-    ['getValue', 'getValues', 'setValue', 'setValues'].forEach(function (name) { wrap(Object.getPrototypeOf(sheet.getRange(1, 1)), name); });
-    ['appendRow', 'deleteRow'].forEach(function (name) { wrap(Object.getPrototypeOf(sheet), name); });
-    wrap(SpreadsheetApp, 'flush');
-  })();
-  // シート全体を覚えておいて、元に戻す
-  var __copy = function (v) { return Array.isArray(v) ? v.map(__copy) : v; };
-  var __saved = __book.getSheets().map(function (sheet) {
-    const fields = {};
-    Object.keys(sheet).forEach(function (key) { fields[key] = __copy(sheet[key]); });
-    return { sheet: sheet, fields: fields };
-  });
-  var __restore = function () {
-    __saved.forEach(function (x) { Object.keys(x.fields).forEach(function (key) { x.sheet[key] = __copy(x.fields[key]); }); });
-    invalidatePaidLeaveGrantMarker_();
-  };`;
-
-/**
- * run() の途中の読み書きを 1 か所ずつ、全部の場所で失敗させる。どこで失敗しても、有給の記録・付与の記録・残日数は、
- * 1 人ずつ「変わる前」か「変わった後」のどちらかにそろっていて、もう一度行えば「変わった後」になること。
- * 2 人（ids）なら、1 人の分が失敗しても、もう 1 人の分は止めないこと。
- * 戻り値: { errors: 1 か所ずつ失敗させたときの、画面に返した文, runWithFault }
- */
+/** run() の途中のどこで失敗しても、有給の記録・付与の記録・残日数が、1 人ずつそろっていること（faults.mjs）。 */
 function checkEveryFailure(shop, run, ids = [ICHIRO]) {
-  const errors = [];
-  const results = new Set(); // 1 人ずつの、変わったかどうか
   const list = (sheet, id, ...keys) => shop.gas.rows(sheet).filter(r => r['スタッフID'] === id).map(r => keys.map(k => r[k]).join(' ')).sort();
-  const state = () => ids.map(id => JSON.stringify([
+  shop.gas.evaluate('openTable_(SHEETS.PAY_HISTORY, PAY_HISTORY_HEADERS)');
+  return failEverywhere(shop, run, () => ids.map(id => JSON.stringify([
     list('スタッフマスター', id, '入社日', '有給残日数', '月給', '氏名'), list('有給休暇', id, '取得希望日', 'ステータス', '備考'),
     list('有給付与履歴', id, '区分', '対象日', '日数', '処理後の残日数', '備考'), list('給与条件の履歴', id, 'この月分まで', '月給', '交通費'),
     list('希望休申請', id, '日付', 'ステータス', '却下理由', '備考'),
-  ]));
-  shop.admin('staff'); // 先にログインしておく
-  shop.gas.evaluate('openTable_(SHEETS.PAY_HISTORY, PAY_HISTORY_HEADERS)');
-  shop.gas.evaluate(FAULTS);
-  const runWithFault = (failAt, times = 1) => {
-    shop.gas.evaluate(`__restore(); __fault = { count: 0, failAt: ${failAt}, times: ${times} }`);
-    const res = run();
-    const count = shop.gas.evaluate('__fault.count');
-    shop.gas.evaluate('__fault.times = 0');
-    return { res, isDone: count < failAt };
-  };
-  const before = state();
-  runWithFault(1, 0);
-  const after = state();
-  ids.forEach((id, i) => assert.notEqual(after[i], before[i]));
-
-  for (let failAt = 1; ; failAt++) {
-    const { res, isDone } = runWithFault(failAt);
-    if (isDone) {
-      if (ids.length === 2) assert.ok(results.has('true,false') && results.has('false,true'), [...results].join(' / '));
-      return { errors, runWithFault };
-    }
-    state().forEach((now, i) => assert.ok(now === before[i] || now === after[i], `${failAt} 回目の読み書きの失敗: ${now}`));
-    results.add(state().map((now, i) => now === after[i]).join());
-    // 保存できていないのに、成功と返さない
-    if (res && res.success) assert.deepEqual(state(), after, `${failAt} 回目の読み書きの失敗を知らせていない`);
-    errors.push(res && res.error);
-    run();
-    assert.deepEqual(state(), after, `${failAt} 回目の読み書きの失敗の後に、もう一度`);
-  }
+  ])));
 }
 
 test('有給の承認・却下・取り消し・登録の途中で書き込みに失敗しても、記録と残日数が食い違わない', () => {

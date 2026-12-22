@@ -44,7 +44,23 @@ test('スタッフIDか日付が正しくない勤怠の行・同じスタッフ
     shop.work('2026-11', ICHIRO, { 7: WORKED });
     shop.setCell('勤怠_202611', 22, '日付', '2026-12-07');
   }), /勤怠_202611 に、スタッフIDか日付が正しくない行.*2026-12-07/);
+  // 日付のセルが、日付ではなく文字になっている
+  for (const date of ['2026-11-07(土)', '2026-11-07 出勤', '2026-11-31', "'2026/11/07", '11月7日', '']) {
+    assert.match(monthError(shop => {
+      shop.work('2026-11', ICHIRO, { 7: WORKED });
+      shop.setCell('勤怠_202611', 22, '日付', date);
+    }), /勤怠_202611 に、スタッフIDか日付が正しくない行/, date);
+  }
   assert.match(monthError(shop => shop.addStaff({ staff_id: ICHIRO, name: '試験 二郎', email: 'jiro@example.com' })), /同じスタッフIDの行が 2 つ以上.*: 試験 二郎/);
+});
+
+test('在籍か退職かが分からない人がいれば確定できない（黙って一覧から外さない）', () => {
+  for (const status of ['休職', '在籍中', '']) {
+    const shop = november();
+    shop.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-05-01', monthly_salary: 240000, status });
+    has(shop.payroll('2026-11').monthIssues, 'error', /ステータスが「在籍」でも「退職」でもない人がいます.*: 見本 花子$/);
+    assert.equal(shop.finalize('2026-11').success, false);
+  }
 });
 
 test('在籍していない月の歩合があれば確定できない', () => {
@@ -294,6 +310,24 @@ test('月初の週にかかる前の月の日に誤りがあれば確定でき�
   assert.equal(done.finalize('2026-11').success, true);
   done.setCell('勤怠_202611', 21, '退勤', '');
   has(done.payroll('2026-12').issues, 'warning', /前の月の勤怠に、直すことが残っています.*: 11\/30/);
+
+  // だれの分か・いつの分か分からない行。12 月の計算に関係しないと分かる 11/2 の行では止めない
+  const monthErrors = (row, column, value) => {
+    const shop = december();
+    shop.setCell('勤怠_202611', row, column, value);
+    return texts(shop.payroll('2026-12').monthIssues, 'error');
+  };
+  const lost = /^勤怠_202611 に、スタッフIDか日付が正しくない行があります（この月の最初の週の残業の計算に入っていません。.*: .*2026-11-/;
+  assert.match(monthErrors(21, 'スタッフID', 'S999999').join(), lost);
+  assert.match(monthErrors(21, '日付', '2026-11-30(月)').join(), lost);
+  assert.match(monthErrors(1, '日付', '2026-11-02(月)').join(), lost); // 日付を読めなければ、関係するかどうかも分からない
+  assert.deepEqual(monthErrors(1, 'スタッフID', 'S999999'), []);
+});
+
+test('1 日が日曜日の月は、前の月の行の誤りを気にしない', () => {
+  const shop = november(); // 2026/11/1 は日曜日
+  shop.work('2026-10', 'S999999', { 31: WORKED });
+  clean(shop);
 });
 
 test('有給の日のシフトに時刻が残っていれば、その長さを所定として数える', () => {

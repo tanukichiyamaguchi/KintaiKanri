@@ -22,6 +22,11 @@ const refused = (reply, sheet, name) => {
   assert.match(reply.error, new RegExp(`シート「${sheet}」の 1 行目に、見出し「${name}」が見つかりません。見出しを元に戻してください`));
 };
 const month = shop => shop.admin('payroll/month', { year: 2026, month: 11 });
+/** 1 行目が空になった表。 */
+const BLANK_FIRST_ROWS = {
+  見出しを消した: ([head, ...rows]) => [head.map(() => ''), ...rows],
+  上に行を足した: table => [table[0].map(() => ''), ...table],
+};
 
 /** 給与計算に使うシートと見出し。 */
 const PAYROLL_HEADERS = {
@@ -95,6 +100,48 @@ test('確定した給与: 給与シートの見出しが変わっていれば、
   }
   assert.equal(slip().data.slip.netPay, 206806);
   assert.match(edit().error, /確定済みのため、変更できません/);
+});
+
+test('1 行目が空になったシートは、記録がないことにして計算しないで、直す見出しを知らせて止める', () => {
+  const shop = fullNovember();
+  const slip = () => shop.admin('payroll/payslip', { year: 2026, month: 11, staffId: ICHIRO });
+  const edit = () => shop.admin('attendance/bulk-save', {
+    staffId: ICHIRO, year: 2026, month: 11, editorRole: 'admin', reason: '打刻もれ', rows: [{ date: '2026-11-02', clockIn: '09:00', clockOut: '19:00' }],
+  });
+  const stopsWhenBlank = (sheet, actions) => {
+    const table = shop.gas.values(sheet);
+    for (const [label, blank] of Object.entries(BLANK_FIRST_ROWS)) {
+      shop.gas.setSheet(sheet, blank(table));
+      for (const action of actions) {
+        const reply = action();
+        assert.equal(reply.success, false, `${sheet} ${label}`);
+        assert.match(reply.error, new RegExp(`シート「${sheet}」の 1 行目に、見出し「.*が見つかりません。見出しを元に戻してください`));
+      }
+    }
+    shop.gas.setSheet(sheet, table);
+  };
+  const before = month(shop);
+  const { netPay } = shop.payroll('2026-11').slip;
+  for (const sheet of Object.keys(PAYROLL_HEADERS)) stopsWhenBlank(sheet, [() => month(shop), () => shop.finalize('2026-11', ICHIRO, netPay)]);
+  assert.deepEqual(month(shop), before);
+  assert.equal(shop.finalize('2026-11', ICHIRO, netPay).success, true);
+  stopsWhenBlank('給与_202611', [() => month(shop), slip, edit]); // 確定が消えたことにして、勤怠を変えさせない
+  assert.equal(slip().data.slip.netPay, netPay);
+});
+
+test('同じ見出しの列が 2 つあっても、書き込む列と同じ列を読む（変えた内容が、もう一方の列の古い値に戻らない）', () => {
+  const shop = createShop();
+  const copy = (sheet, name) => {
+    const table = shop.gas.values(sheet);
+    shop.gas.setSheet(sheet, table.map(row => [...row, row[table[0].indexOf(name)]])); // 列をコピーして、右に貼り付けた
+  };
+  copy('スタッフマスター', '月給');
+  copy('スタッフマスター', '有給残日数');
+  assert.equal(shop.admin('staff/update', { staffId: ICHIRO, monthlySalary: 270000, payFromMonth: '2026-11' }).success, true);
+  assert.equal(shop.admin('paid-leave/register', { staffId: ICHIRO, leaveDate: '2026-12-24' }).success, true);
+  assert.equal(shop.admin('paid-leave/register', { staffId: ICHIRO, leaveDate: '2026-12-25' }).success, true);
+  const { monthlySalary, paidLeaveBalance } = shop.admin('staff/detail', undefined, { staffId: ICHIRO }).data;
+  assert.deepEqual([monthlySalary, paidLeaveBalance, shop.payroll('2026-11').slip.baseSalary], [270000, 18, 270000]); // 10 日 + 付与 10 日 − 2 日
 });
 
 test('有給: 有給のシートの見出しが変わっている間は、付与もシフト表からの登録もしない（毎日くり返して、残日数がずれない）', () => {

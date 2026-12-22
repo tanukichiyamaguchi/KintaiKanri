@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createShop, normalNovember, november, weekdays, messages, hasMessage, ICHIRO, HANAKO, TABLES } from './shop.mjs';
+import { failEverywhere } from './faults.mjs';
 
 test('勤怠や登録に誤りがある月は、理由を出して確定できない', () => {
   const none = Object.fromEntries(Object.keys(weekdays('2026-11', 1)).map(d => [d, null]));
@@ -268,6 +269,16 @@ test('給与条件の履歴に、読み取れない月や金額があれば確�
   assert.deepEqual([slip.baseSalary, slip.transportation], [250000, 0]);
 });
 
+test('給与条件の履歴に、スタッフマスターにないスタッフIDの行があれば確定できない（変える前の月給に、今の月給を使わない）', () => {
+  for (const staffId of ['s100001', 'S100001 ', '']) {
+    const shop = november();
+    shop.addRow(TABLES.payHistory, { staff_id: staffId, name: '試験 一郎', until_month: '2026-11', monthly_salary: 250000 });
+    const { monthIssues } = shop.payroll('2026-11');
+    hasMessage({ issues: monthIssues }, '「給与条件の履歴」に、スタッフマスターにないスタッフIDの行があります', 'error');
+    assert.equal(shop.finalize('2026-11').success, false);
+  }
+});
+
 test('月給・交通費・標準報酬月額を何度変えても、それぞれの月の額で計算する', () => {
   const shop = createShop();
   shop.addStaff({
@@ -347,6 +358,51 @@ test('給与設定: 適用開始月ごとに別の行で残り、前の月は前
     [['2027-04', 120, 'hours'], ['2026-12', 125, 'calendar'], ['2026-04', 105, 'calendar']]);
   assert.equal(shop.payroll('2026-11').slip.hourlyRate, 1500);
   assert.equal(shop.payroll('2026-12').slip.hourlyRate, 1625); // 260,000 × 12 ÷（240 日 × 8 時間）
+});
+
+test('給与計算の決まり・保険料率・確定の取り消し: 画面を開いた後に内容が変わっていたら、上書きしないで知らせる', () => {
+  const shop = november();
+  const opened = () => shop.admin('payroll/settings').data;
+  const saveRates = (health, before) => shop.admin('payroll/rates/save', {
+    effectiveMonth: '2026-10', health, childSupport: 0.115, nursing: 0.81, pension: 9.15, employment: 0.5, before,
+  });
+  const forms = [
+    ['settings', (value, before) => shop.settings({ annualHolidays: value, before }), s => s.annualHolidays, [110, 100, 112]],
+    ['rates', saveRates, s => s.health, [4.955, 4.93, 4.96]],
+  ];
+  for (const [key, save, valueOf, [other, stale, old]] of forms) {
+    const before = opened()[key];
+    assert.equal(save(other, before).success, true); // ほかの画面が、先に保存した
+    assert.match(save(stale, before).error, /登録の内容が、画面を開いた後に変わっています/);
+    assert.equal(valueOf(opened()[key][0]), other);
+    assert.equal(save(stale, opened()[key]).success, true); // 開き直せば保存できる
+    assert.equal(save(old).success, true); // 前の版の画面（before を送らない）
+    assert.equal(valueOf(opened()[key][0]), old);
+  }
+
+  shop.settings(); // 年間休日 105 日に戻す
+  assert.equal(saveRates(4.925).success, true);
+  const reopen = netPay => shop.admin('payroll/reopen', { year: 2026, month: 11, staffId: ICHIRO, netPay });
+  assert.equal(shop.finalize('2026-11').success, true);
+  assert.equal(reopen(206806).success, true);
+  shop.tax('2026-11', ICHIRO, 6000, 10000);
+  assert.equal(shop.finalize('2026-11').success, true); // ほかの画面が、直して確定し直した
+  assert.match(reopen(206806).error, /確定した内容が、画面を開いた後に変わっています/);
+  assert.equal(shop.payroll('2026-11').finalized, true);
+  assert.equal(reopen().success, true); // 前の版の画面
+});
+
+test('設定の保存は、ほかの保存と重なったら断り、何も変えない', () => {
+  const shop = createShop();
+  const tables = () => ['給与設定', '保険料率'].map(name => shop.gas.values(name));
+  const before = tables();
+  shop.gas.host.lockBusy = 'user';
+  for (const reply of [
+    shop.settings({ annualHolidays: 110 }),
+    shop.admin('payroll/rates/save', { effectiveMonth: '2026-10', health: 4.95, childSupport: 0.115, nursing: 0.81, pension: 9.15, employment: 0.5 }),
+  ]) assert.deepEqual([reply.success, !!reply.error], [false, true]);
+  shop.gas.host.lockBusy = false;
+  assert.deepEqual(tables(), before);
 });
 
 test('給与設定: 所定労働時間が年の平均で週 44 時間を超える決まりは、受け付けない', () => {
@@ -459,4 +515,65 @@ test('給与の操作を断るときは、必ず success: false で返す（画�
   assert.equal(shop.finalize('2026-11').success, true);
   denied(/すでに確定/, shop.finalize('2026-11'));
   denied(/確定済み/, shop.admin('payroll/inputs', { ...ym, staffId: ICHIRO, before, incomeTax: 1, residentTax: 1 }));
+});
+
+test('歩合・税額の保存の途中で書き込みに失敗しても、前の内容が消えたり、ほかの人の分が変わったりしない', () => {
+  const shop = november();
+  shop.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-06-01', monthly_salary: 200000, standard_monthly: 200000 });
+  // 同じ項目・同じ額の歩合が 2 行ある人
+  const saved = [{ name: '店販', amount: 1000 }, { name: '店販', amount: 1000 }, { name: '1/2', amount: 500 }];
+  shop.tax('2026-11', HANAKO, 3000, 4000, { incentives: [{ name: '店販', amount: 7000 }] });
+  shop.tax('2026-11', ICHIRO, 5000, 10000, { incentives: saved });
+  const { inputs } = shop.payroll('2026-11');
+  assert.deepEqual(inputs.incentives, saved);
+  const rows = (sheet, id) => shop.gas.rows(sheet).filter(r => r['スタッフID'] === id).map(r => JSON.stringify(r)).sort();
+  const others = () => JSON.stringify([rows('歩合_202611', HANAKO), rows('税額_202611', HANAKO)]);
+  const before = others();
+  const check = (values, label) => {
+    const save = () => shop.admin('payroll/inputs', { year: 2026, month: 11, staffId: ICHIRO, before: inputs, ...values });
+    const { errors } = failEverywhere(shop, save, () => {
+      assert.equal(others(), before);
+      return [JSON.stringify([rows('歩合_202611', ICHIRO), rows('税額_202611', ICHIRO)])];
+    });
+    assert.ok(errors.includes(`${label}を保存できなかったため、元に戻しました。少し待ってから、もう一度お試しください`), errors.join('\n'));
+    shop.gas.evaluate('__restore()');
+  };
+  check({ incentives: [{ name: '店販', amount: 1000 }, { name: '指名', amount: 2000 }] }, '歩合');
+  check({ incentives: [] }, '歩合');
+  check({ incomeTax: 5100, residentTax: 10000, yearEndAdjustment: 0, taxableAmount: 1 }, '税額');
+});
+
+test('翌月の給与を先に確定した後に、月末の週の勤怠を直したら、この月の画面でも知らせる', () => {
+  const shop = createShop({ now: '2027-01-12 12:00' });
+  // 12/5（土）にも働いて、12 月の最初の週は、11/30 からの 48 時間（残業 4 時間）
+  shop.shift('2026-11', { '試験 一郎': weekdays('2026-11', '10:00-19:00') });
+  shop.shift('2026-12', { '試験 一郎': { ...weekdays('2026-12', '10:00-19:00'), 5: '10:00-19:00' } });
+  shop.work('2026-11', ICHIRO, weekdays('2026-11', ['10:00', '19:00']));
+  shop.work('2026-12', ICHIRO, { ...weekdays('2026-12', ['10:00', '19:00']), 5: ['10:00', '19:00'] });
+  for (const ym of ['2026-11', '2026-12']) { shop.approveMonth(ICHIRO, ym); shop.tax(ym, ICHIRO, 5000, 10000); }
+  const finalize = (month, payDate) => shop.admin('payroll/finalize', {
+    year: 2026, month, payDate, staff: [{ staffId: ICHIRO, netPay: shop.payroll(`2026-${month}`).slip.netPay }],
+  });
+  assert.equal(finalize(12, '2027-01-25').success, true);
+  const notices = () => shop.payroll('2026-11').monthIssues.map(x => `[${x.level}] ${x.message}`);
+  assert.deepEqual(notices(), []);
+  // 11/29（日）に 8 時間働いていたので、12 月の最初の週は 56 時間になる
+  const row = { date: '2026-11-29', clockIn: '10:00', clockOut: '19:00', breakMinutes: 60, breakMinutesIsManual: false, remarks: '' };
+  assert.equal(shop.admin('attendance/bulk-save', { staffId: ICHIRO, year: 2026, month: 11, editorRole: 'admin', reason: '打刻もれ', rows: [row] }).success, true);
+  assert.deepEqual(notices(), ['[warning] 翌月（2026-12）の給与は確定済みですが、今計算すると金額が変わる人がいます: 試験 一郎'
+    + '。翌月の画面で確かめてください（月末の週の勤怠は、翌月の残業の計算にも使います）']);
+  assert.equal(shop.payroll('2026-12').issues.length, 1); // 翌月の画面でも知らせている
+  // この月は確定できる。翌月を確定し直すと、知らせは消える
+  shop.tax('2026-11', ICHIRO, 5000, 10000);
+  assert.equal(finalize(11, '2026-12-25').success, true);
+  assert.equal(shop.admin('payroll/reopen', { year: 2026, month: 12, staffId: ICHIRO }).success, true);
+  shop.tax('2026-12', ICHIRO, 5000, 10000);
+  assert.deepEqual(notices(), []);
+  assert.equal(finalize(12, '2027-01-25').success, true);
+  assert.deepEqual(notices(), []);
+  // 翌月のシートの見出しが変えられていても、この月の画面は開ける
+  const [head, ...taxes] = shop.gas.values('税額_202612');
+  shop.gas.setSheet('税額_202612', [['番号', ...head.slice(1)], ...taxes]);
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0], /^\[warning\] 翌月（2026-12）の給与は確定済みですが、今の内容と合っているか確かめられませんでした: シート「税額_202612」/);
 });

@@ -426,6 +426,21 @@ test('スタッフマスター・給与設定・保険料率のシートに、�
   assert.deepEqual([monthIssues, issues, slip.netPay], [[], [], 206806]);
 });
 
+test('月ごとのシートと記録のシートの途中に、空の行があっても、計算も確定もできる', () => {
+  const shop = november({ applications: [['overtime', 'rejected']] });
+  assert.equal(shop.tax('2026-11', ICHIRO, 5000, 10000, { incentives: [{ name: '指名', amount: 3000 }] }).success, true);
+  assert.equal(shop.admin('staff/update', { staffId: ICHIRO, transportation: 5000, payFromMonth: '2026-12' }).success, true);
+  shop.paidLeave(ICHIRO, '2026-12-24');
+  const before = shop.payroll('2026-11');
+  for (const name of ['勤怠_202611', '歩合_202611', '税額_202611', '給与条件の履歴', '勤怠申請', '有給休暇', '月次提出']) {
+    const [head, ...rows] = shop.gas.values(name);
+    assert.ok(rows.length, name);
+    shop.gas.setSheet(name, [head, head.map(() => ''), ...rows]);
+  }
+  assert.deepEqual(shop.payroll('2026-11'), before);
+  assert.equal(shop.finalize('2026-11').success, true);
+});
+
 test('対象者: 出勤の記録がまだなくても、月末の日の入社・1 日の退職なら出す', () => {
   const listed = values => {
     const shop = november();
