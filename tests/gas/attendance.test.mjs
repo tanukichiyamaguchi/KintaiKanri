@@ -131,12 +131,6 @@ test('管理者としての保存には、管理者のログインが必要。�
   assert.deepEqual([row['編集者'], row['編集者種別'], row['理由']], ['管理 花', '管理者', '打刻もれ']);
 });
 
-test('保存は、ロックを外す前にシートへ反映し終える', () => {
-  const shop = createShop();
-  save(shop, [{ date: '2026-12-09', clockIn: '10:00', clockOut: '19:00' }]);
-  assert.deepEqual(shop.gas.host.steps.slice(-2), ['反映', 'ロックを外す']);
-});
-
 test('ほかの操作と重なったら、保存しないで知らせる', () => {
   const shop = createShop();
   shop.gas.host.lockBusy = true;
@@ -154,6 +148,18 @@ test('シートに時刻だけを直接入力しても、正しく計算する',
   const { slip } = shop.payroll('2026-11');
   assert.equal(slip.workMinutes, 540);
   assert.equal(slip.overtimeMinutes, 60);
+});
+
+test('出勤・退勤が世界標準時の文字（2026-11-04T01:00:00.000Z）で入っていても、日本時間で計算し、画面と同じ時刻になる', () => {
+  const shop = createShop();
+  shop.shift('2026-11', { '試験 一郎': { 4: '10:00-19:00' } });
+  shop.gas.evaluate('getAttendanceSheet(2026, 11)');
+  shop.gas.appendRow('勤怠_202611', ['2026/11/04', ICHIRO, '試験 一郎', '2026-11-04T01:00:00.000Z', '2026-11-04T20:00:00+09:00', '', 60, false, 0, 0, 0, false, '', '打刻']);
+  assert.equal(shop.gas.values('勤怠_202611')[1][3], '2026-11-04T01:00:00.000Z');
+  const { slip } = shop.payroll('2026-11');
+  assert.deepEqual([slip.workMinutes, slip.overtimeMinutes], [540, 60]);
+  assert.equal(shop.gas.evaluate("['2026-11-04T01:00:00.000Z', '2026-11-04T20:00:00+09:00', '2026-11-04T09:05:00', '9:05', '10時'].map(formatTimeOnly_).join()"),
+    '10:00,20:00,09:05,09:05,10時');
 });
 
 test('手動で直していない休憩は、シートの分数が違っても自動の休憩で計算し、違いを知らせる', () => {

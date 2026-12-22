@@ -539,6 +539,15 @@ test('歩合の項目名: 画面からは必ず書いてもらい、シートで
   assert.equal(shop.payroll('2026-11').slip.incentiveDetail, '歩合 1,000円');
 });
 
+test('歩合の項目名: 記号で始まるものも数式にならず、確定した後の給与明細まで書いたとおりに残る', () => {
+  const shop = november();
+  shop.tax('2026-11', ICHIRO, 5000, 10000, { incentives: [{ name: '=店販', amount: 1000 }, { name: '+指名', amount: 500 }] });
+  const { slip } = shop.payroll('2026-11');
+  assert.equal(slip.incentiveDetail, '=店販 1,000円、+指名 500円');
+  assert.equal(shop.finalize('2026-11').success, true);
+  assert.deepEqual(shop.payroll('2026-11').slip.incentiveDetail, slip.incentiveDetail);
+});
+
 test('歩合・税額: 前後の空白を取り、7 桁までの金額を保存する。歩合がなければシートを作らない', () => {
   const shop = november({ tax: null });
   const save = more => shop.admin('payroll/inputs', { year: 2026, month: 11, staffId: ICHIRO, before: shop.payroll('2026-11').inputs, ...more });

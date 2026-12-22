@@ -79,6 +79,27 @@ const SALARY_HEADERS = [
   'taxable_amount', 'standard_monthly', 'hourly_rate', 'rate_month',
   'finalized_at', 'finalized_by', 'remarks',
 ];
+/** 計算に使う勤怠シート・勤怠申請・月次提出の列。 */
+const ATTENDANCE_COLUMNS_USED = [
+  'date', 'staff_id', 'clock_in', 'clock_out', 'break_minutes', 'break_minutes_is_manual', 'work_minutes',
+];
+const APPLICATION_COLUMNS_USED = [
+  'staff_id', 'date', 'type', 'reason_type', 'planned_start', 'planned_end', 'actual_start', 'actual_end', 'status',
+];
+const SUBMISSION_COLUMNS_USED = ['staff_id', 'year_month', 'status'];
+/** 前の版で作ったシートには無い列（次に保存するときに足す）。 */
+const LATER_COLUMNS = {
+  'スタッフマスター': ['standard_monthly', 'retire_date', 'employment_enrollment'],
+  '保険料率': ['child_support_rate'],
+  '税額': ['year_end_adjustment', 'taxable_amount'],
+  '給与': SALARY_HEADERS.filter(function (key) {
+    return [
+      'staff_id', 'name', 'base_salary', 'overtime_pay', 'night_pay', 'holiday_pay', 'transportation', 'incentive', 'gross_pay',
+      'health_insurance', 'nursing_insurance', 'pension', 'employment_insurance', 'income_tax', 'resident_tax',
+      'total_deduction', 'net_pay',
+    ].indexOf(key) === -1;
+  }),
+};
 
 // ============================================================
 // 1 円未満の処理（引数は整数の「分子 ÷ 分母」）
@@ -184,6 +205,13 @@ function readSheetRows_(name) {
   return sheetToObjects(getSpreadsheet().getSheetByName(name));
 }
 
+/** 計算に使うシートを読む。必要な列の見出しがなければエラー（requireColumns_）。 */
+function readTable_(name, keys) {
+  const rows = readSheetRows_(name);
+  if (rows.length) requireColumns_(name, keys, Object.keys(rows[0]));
+  return rows;
+}
+
 /** 予定の始業・終業（'HH:mm'）から { start, end, minutes } を作る。休憩は、打刻のときと同じ法定の休憩とみなす。時刻がなければ null。 */
 function plannedWork_(start, end) {
   const elapsed = minutesBetween_(start, end);
@@ -199,10 +227,10 @@ function pickByMonth_(rows, ym) {
 function loadPayrollSource_(year, month) {
   const ym = year + '-' + pad2_(month);
   const prev = previousYearMonth_(ym).split('-').map(Number);
-  const staff = readSheetRows_(SHEETS.STAFF_MASTER).filter(function (s) { return s.staff_id; });
+  const staff = readTable_(SHEETS.STAFF_MASTER, STAFF_MASTER_HEADERS).filter(function (s) { return s.staff_id; });
   const nameToId = staffIdsByName_(staff);
   const shift = readShiftSheet_(year, month, nameToId);
-  const attendance = readSheetRows_(attendanceSheetName_(year, month));
+  const attendance = readTable_(attendanceSheetName_(year, month), ATTENDANCE_COLUMNS_USED);
   const saved = readPayrollSettings_();
   const settings = pickByMonth_(saved.rows, ym);
   const settingsError = saved.problem || (settings
@@ -216,17 +244,22 @@ function loadPayrollSource_(year, month) {
     today: todayYmd_(),
     staff: staff,
     // 月初の週は前月から続いているので、週 44 時間の判定に前月の勤怠とシフトも使う
-    attendance: readSheetRows_(attendanceSheetName_(prev[0], prev[1])).concat(attendance),
+    attendance: readTable_(attendanceSheetName_(prev[0], prev[1]), ATTENDANCE_COLUMNS_USED).concat(attendance),
     monthAttendance: attendance,
     shiftExists: shift.exists,
     shiftSkippedRows: shift.skippedRows,
     shiftProblems: shift.problems,
     shifts: readShiftSheet_(prev[0], prev[1], nameToId).shifts.filter(function (s) { return s.staffId; }).concat(shift.shifts),
-    applications: readSheetRows_(SHEETS.APPLICATIONS),
-    leaves: readSheetRows_(SHEETS.PAID_LEAVE),
+    applications: readTable_(SHEETS.APPLICATIONS, APPLICATION_COLUMNS_USED),
+    leaves: readTable_(SHEETS.PAID_LEAVE, PAID_LEAVE_COLUMNS_USED),
     settings: settingsError ? null : settings,
     settingsError: settingsError,
   };
+}
+
+/** 承認も却下もされていない申請・有給か。状態が空欄や、読めない書き方の行も、確かめるまでは承認待ちとみなす。 */
+function isWaiting_(row) {
+  return ['approved', 'rejected', 'cancelled'].indexOf(row.status) === -1;
 }
 
 /** 月初の週の日曜日から月末まで、1 日ずつの予定・実績・申請・有給（inMonth が false の日は前月）。 */
@@ -282,7 +315,7 @@ function buildWorkDays_(src, staff) {
       absencePlan: absence ? plannedWork_(formatTimeOnly_(absence.planned_start), formatTimeOnly_(absence.planned_end)) : null,
       applications: applications[date] || [],
       paidLeave: leaveStatuses.indexOf('approved') !== -1,
-      paidLeavePending: leaveStatuses.indexOf('pending') !== -1,
+      paidLeavePending: (leaves[date] || []).some(isWaiting_),
     }));
   }
   return days;
@@ -389,7 +422,7 @@ function judgeWorkDay_(d) {
   if (d.duplicated) issue('error', '同じ日の勤怠が 2 行以上あります');
   if (d.timeError) issue('error', d.timeError);
   if (d.past && !d.clockIn !== !d.clockOut) issue('error', '出勤か退勤の時刻が入っていません');
-  const pending = d.paidLeavePending || d.applications.some(function (a) { return a.status === 'pending'; });
+  const pending = d.paidLeavePending || d.applications.some(isWaiting_);
   if (pending) issue('error', '承認待ちの申請があります');
   if (d.paidLeave) {
     r.notes.push('有給');
@@ -738,7 +771,7 @@ function calculatePayroll_(src, staff) {
   const birthDate = toYmdString_(staff.birth_date);
   const hasSalary = terms.monthlySalary > 0 && isYen_(terms.monthlySalary);
   const canCalculate = !!settings && !!src.rates && hasSalary; // 決まり・料率の誤りは payrollMonthIssues_ が知らせる
-  if (!hasSalary) error('月給が登録されていません（スタッフ管理）');
+  if (!hasSalary) error(terms.monthlySalary > 0 ? '月給が、円単位の数字ではありません（スタッフ管理）' : '月給が登録されていません（スタッフ管理）');
   if (staff.transportation && !isYen_(staff.transportation)) error('交通費が、円単位の数字ではありません（スタッフ管理）');
   if (src.payHistory.some(function (h) {
     return String(h.staff_id) === String(staff.staff_id) && !(formatYearMonthValue_(h.until_month)
@@ -850,6 +883,22 @@ function calculatePayroll_(src, staff) {
 // シートの読み書き
 // ============================================================
 
+/**
+ * シートの 1 行目に、必要な列の見出しがなければエラーにする。見出しの文字を変えられた列は空とみなされるので、
+ * そのまま進めると、金額が黙って変わったり、有給を毎日くり返し付与したりしてしまうため。
+ * headers: 1 行目の値か、読んだ行のキー
+ */
+function requireColumns_(name, keys, headers) {
+  const missing = keys.filter(function (key) { return findHeaderIndex_(headers, key) === -1; });
+  const later = LATER_COLUMNS[name.replace(/_\d+$/, '')] || [];
+  // あとから足す列が 1 つもなければ、前の版のままのシート。一部だけないのは、見出しが変えられている
+  const isOldSheet = later.every(function (key) { return missing.indexOf(key) !== -1; });
+  const lost = missing.filter(function (key) { return !isOldSheet || later.indexOf(key) === -1; });
+  if (lost.length) {
+    throw new Error('シート「' + name + '」の 1 行目に、見出し「' + localizeHeaders_(lost).join('」「') + '」が見つかりません。見出しを元に戻してください');
+  }
+}
+
 /** シートの 1 行目に無い列を右端に足して、見出しの配列を返す。 */
 function ensureColumns_(sheet, keys) {
   const headers = getHeaderRow_(sheet);
@@ -862,10 +911,11 @@ function ensureColumns_(sheet, keys) {
   return headers.concat(labels);
 }
 
-/** シートを開く。なければ見出しつきで作り、足りない列があれば足す。 */
+/** 計算に使うシートを、書くために開く。なければ見出しつきで作り、前の版のシートなら足りない列を足す。 */
 function openTable_(name, keys) {
   const ss = getSpreadsheet();
   const sheet = ss.getSheetByName(name) || ss.insertSheet(name);
+  if (sheet.getLastRow() > 1) requireColumns_(name, keys, getHeaderRow_(sheet));
   return { sheet: sheet, headers: ensureColumns_(sheet, keys) };
 }
 
@@ -895,8 +945,8 @@ function deleteTableRows_(table, matches) {
  * 適用開始月ごとの表（給与設定・保険料率）を読む。rows は新しい順。
  * problem は、適用開始月を読めない行や、同じ月の行が 2 つ以上あって、どれを使うか決められないときの説明。
  */
-function readMonthlyTable_(name, key, toValues) {
-  const rows = readSheetRows_(name).filter(function (r) {
+function readMonthlyTable_(name, headers, key, toValues) {
+  const rows = readTable_(name, headers).filter(function (r) {
     return Object.keys(r).some(function (k) { return r[k] !== ''; });
   }).map(function (r) {
     return Object.assign({ effectiveMonth: formatYearMonthValue_(r[key]) }, toValues(r));
@@ -914,7 +964,7 @@ function newestFirst_(rows) {
 
 /** 「給与設定」シート。 */
 function readPayrollSettings_() {
-  return readMonthlyTable_(SHEETS.PAYROLL_SETTINGS, 'effective_month', function (r) {
+  return readMonthlyTable_(SHEETS.PAYROLL_SETTINGS, PAYROLL_SETTING_HEADERS, 'effective_month', function (r) {
     return {
       annualHolidays: safeNumber_(r.annual_holidays, 0),
       dailyMinutes: safeNumber_(r.daily_work_minutes, 0),
@@ -941,7 +991,7 @@ function payrollSettingsError_(s) {
 
 /** 保険料率。同じ月の行がシートにあれば、OFFICIAL_INSURANCE_RATES より優先する。 */
 function readInsuranceRates_() {
-  const saved = readMonthlyTable_(SHEETS.INSURANCE_RATES, 'effective_date', function (r) {
+  const saved = readMonthlyTable_(SHEETS.INSURANCE_RATES, INSURANCE_RATE_HEADERS, 'effective_date', function (r) {
     return {
       health: safeNumber_(r.health_insurance_rate, 0),
       childSupport: safeNumber_(r.child_support_rate, 0),
@@ -994,14 +1044,14 @@ function loadPayrollMonth_(body) {
   const ratesError = saved.problem || (rates
     ? withMonth_(insuranceRatesError_(rates), rates)
     : 'この月の保険料率が登録されていないため、金額を計算できません（設定）');
-  const salaryRows = readSheetRows_(salarySheetName_(year, month));
+  const salaryRows = readTable_(salarySheetName_(year, month), SALARY_HEADERS);
   return Object.assign(src, {
-    payHistory: readSheetRows_(SHEETS.PAY_HISTORY),
-    submissions: readSheetRows_(SHEETS.SUBMISSIONS),
+    payHistory: readTable_(SHEETS.PAY_HISTORY, PAY_HISTORY_HEADERS),
+    submissions: readTable_(SHEETS.SUBMISSIONS, SUBMISSION_COLUMNS_USED),
     rates: ratesError ? null : rates,
     ratesError: ratesError,
-    taxes: readSheetRows_(taxSheetName_(year, month)),
-    incentives: readSheetRows_(incentiveSheetName_(year, month)),
+    taxes: readTable_(taxSheetName_(year, month), TAX_HEADERS),
+    incentives: readTable_(incentiveSheetName_(year, month), INCENTIVE_HEADERS),
     salaryRows: salaryRows,
     finalized: salaryRows.filter(isFinalized_),
   });
@@ -1023,7 +1073,7 @@ function isPayrollFinalized_(staffId, year, month) {
 }
 
 function finalizedRows_(year, month) {
-  return readSheetRows_(salarySheetName_(year, month)).filter(isFinalized_);
+  return readTable_(salarySheetName_(year, month), SALARY_HEADERS).filter(isFinalized_);
 }
 
 function isFinalized_(row) {
@@ -1352,12 +1402,12 @@ const PAY_TERM_COLUMNS = [
 ];
 
 /**
- * スタッフマスターの給与条件を変える前に、それまでの内容を「給与条件の履歴」に残す。
+ * スタッフマスターの給与条件を変えるときに、それまでの内容を「給与条件の履歴」に残す準備をする。
  * これより前の月を計算するときは、履歴の内容が使われる。
  *   current  変更前のスタッフマスターの行   values  これから書く値   payFromMonth  何月分の給与から変えるか（画面で選ぶ）
- * 戻り値: 続けられないときの説明。なければ ''
+ * 戻り値: { error: 続けられないときの説明 } か { write: 履歴を書く処理（writeAllOrNothing_ の中で使う） }。残すものがなければ {}
  */
-function keepOldPayTerms_(current, values, payFromMonth, updatedBy) {
+function planOldPayTerms_(current, values, payFromMonth, updatedBy) {
   // 読み取れない値（「1万円」など）を直すだけなら、はじめから正しい値だったとみなす
   const old = Object.assign({}, current);
   PAY_TERM_COLUMNS.forEach(function (x) {
@@ -1369,9 +1419,9 @@ function keepOldPayTerms_(current, values, payFromMonth, updatedBy) {
   const changed = PAY_TERM_COLUMNS.filter(function (x) {
     return now[x[1]] !== next[x[1]] && (x[1] === 'standardMonthly' ? now.standardMonthly !== '' : now.monthlySalary > 0);
   });
-  if (!changed.length) return '';
+  if (!changed.length) return {};
   const fromMonth = formatYearMonthValue_(payFromMonth);
-  if (!fromMonth) return '月給・交通費・標準報酬月額・雇用保険を、何月分の給与から変えるかを選んでください';
+  if (!fromMonth) return { error: '月給・交通費・標準報酬月額・雇用保険を、何月分の給与から変えるかを選んでください' };
 
   const until = previousYearMonth_(fromMonth);
   const table = openTable_(SHEETS.PAY_HISTORY, PAY_HISTORY_HEADERS);
@@ -1381,17 +1431,24 @@ function keepOldPayTerms_(current, values, payFromMonth, updatedBy) {
     return { index: i, values: values, month: formatYearMonthValue_(values.until_month) };
   }).filter(function (h) { return h.index > 0 && String(h.values.staff_id) === String(current.staff_id); });
 
-  if (!history.some(function (h) { return h.month === until; })) {
-    const before = payTermsFor_(history.map(function (h) { return h.values; }), old, until);
-    const row = { staff_id: current.staff_id, name: textCell_(current.name), until_month: until, updated_at: new Date().toISOString(), updated_by: textCell_(updatedBy) };
-    PAY_TERM_COLUMNS.forEach(function (x) { row[x[0]] = before[x[1]]; });
-    table.sheet.appendRow(toTableRow_(table, row));
-  }
-  // もっと後の月からの変更が先に登録してあれば、今回変えた項目だけを、そこまでの分にも反映する
-  const newValues = {};
-  changed.forEach(function (x) { newValues[x[0]] = next[x[1]]; });
-  history.filter(function (h) { return h.month > until; }).forEach(function (h) {
-    setRowValuesByColumnNames_(table.sheet, h.index + 1, table.headers, rows[h.index], newValues);
-  });
-  return '';
+  return {
+    write: function (undo) {
+      if (!history.some(function (h) { return h.month === until; })) {
+        const before = payTermsFor_(history.map(function (h) { return h.values; }), old, until);
+        const row = { staff_id: current.staff_id, name: textCell_(current.name), until_month: until, updated_at: new Date().toISOString(), updated_by: textCell_(updatedBy) };
+        PAY_TERM_COLUMNS.forEach(function (x) { row[x[0]] = before[x[1]]; });
+        undo(function () {
+          deleteTableRows_(table, function (r) { return String(r.staff_id) === String(current.staff_id) && formatYearMonthValue_(r.until_month) === until; });
+        });
+        table.sheet.appendRow(toTableRow_(table, row));
+      }
+      // もっと後の月からの変更が先に登録してあれば、今回変えた項目だけを、そこまでの分にも反映する
+      const newValues = {};
+      changed.forEach(function (x) { newValues[x[0]] = next[x[1]]; });
+      history.filter(function (h) { return h.month > until; }).forEach(function (h) {
+        undo(function () { restoreCells_(table, h.index + 1, rows[h.index], Object.keys(newValues)); });
+        setRowValuesByColumnNames_(table.sheet, h.index + 1, table.headers, rows[h.index], newValues);
+      });
+    },
+  };
 }

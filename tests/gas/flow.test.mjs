@@ -202,9 +202,10 @@ test('最後の管理者は消せない。スタッフのメールアドレス�
 test('最初の管理者は、スプレッドシートのメニューから 1 人だけ登録できる', () => {
   const gas = createGas({ now: '2026-12-10 12:00' });
   const messages = [];
+  let email = ' Owner@example.com ';
   gas.host.ui = {
     ButtonSet: {}, Button: { OK: 'ok' },
-    prompt: () => ({ getSelectedButton: () => 'ok', getResponseText: () => ' Owner@example.com ' }),
+    prompt: () => ({ getSelectedButton: () => 'ok', getResponseText: () => email }),
     alert: text => messages.push(text),
   };
   gas.call('setupSystem');
@@ -214,6 +215,15 @@ test('最初の管理者は、スプレッドシートのメニューから 1 �
   assert.equal(gas.request('auth', { body: { email: 'owner@example.com', password } }).success, true);
   assert.match(messages[1], /すでに登録されています/);
   assert.equal(gas.rows('管理者').length, 1);
+  // パスワードのない行しか残っていなければ、だれもログインできないので、もう一度使える（同じメールアドレスなら、その行のパスワードを決める）
+  for (const [next, rows] of [['owner@example.com', 1], ['second@example.com', 2]]) {
+    gas.evaluate("setRowValuesByColumnNames_(getOrCreateSheet(SHEETS.ADMINS), 2, getHeaderRow_(getOrCreateSheet(SHEETS.ADMINS)), [], { password_hash: '' })");
+    email = next;
+    gas.setNow('2026-12-10 12:0' + rows);
+    gas.call('menuAddFirstAdmin');
+    assert.equal(gas.request('auth', { body: { email, password: messages.at(-1).match(/パスワード: (\S+)/)[1] } }).success, true);
+    assert.equal(gas.rows('管理者').length, rows);
+  }
 });
 
 // ---- シフト表 ----

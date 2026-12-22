@@ -229,13 +229,17 @@ test('シフト表のセル: いろいろな書き方を読み、打ち間違い
     assert.deepEqual([read(text).startTime, read(text).endTime, read(text).parseError], ['10:00', '19:00', undefined], text);
   }
   assert.deepEqual([read('9:30-14:00').startTime, read('18:00-27:00').endTime], ['09:30', '27:00']);
+  // 境目: 開始は 23:59 まで、終了は翌日 5:59（29:59）まで、長さは 1 分から 15 時間未満
+  for (const [text, start, end] of [['23:59-29:59', '23:59', '29:59'], ['10:59-19:59', '10:59', '19:59'], ['10:00-10:01', '10:00', '10:01'], ['10:00-24:59', '10:00', '24:59'], ['0:00-0:30', '00:00', '00:30']]) {
+    assert.deepEqual([read(text).startTime, read(text).endTime, read(text).parseError], [start, end, undefined], text);
+  }
   assert.deepEqual([read('10:00-19:00(仮)').isTentative, read('10:00-19:00（仮）').isTentative], [true, true]);
   for (const text of ['休', '休み', 'お休み', '休日', '公休', '定休', '定休日', '希望休', '希休', '×', '✕', 'x', 'X', '-', '－', 'ー', '―', 'OFF', 'off', '有給', '年休']) {
     assert.equal(read(text).isOff, true, text);
   }
   assert.equal(read('有給').isPaidLeave, true);
   assert.equal(read('欠勤').isAbsence, true);
-  for (const text of ['10:00-9:00', '10:00-10:00', '10:60-19:00', '24:00-29:00', '10:00-30:00', '10-19', '早番', '10:00-19:00 早番']) {
+  for (const text of ['10:00-9:00', '10:00-10:00', '10:60-19:00', '10:00-19:60', '24:00-29:00', '20:00-30:00', '10:00-25:00', '10-19', '早番', '10:00-19:00 早番']) {
     assert.equal(read(text).parseError, text, text);
     assert.equal(read(text).isOff, false, text);
   }

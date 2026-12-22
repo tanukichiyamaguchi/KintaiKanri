@@ -5,6 +5,7 @@
  * 本物のスプレッドシートと同じ動きで、計算結果に影響するものを再現している。
  *   - 文字列を書くと、セルの表示形式が '@'（書式なしテキスト）でない限り、
  *     日付・年月・時刻・数値・TRUE/FALSE に自動で変換される（'2026-04' は 2026/4/1 の日付になる）
+ *   - 「=」「+」で始まる文字列は数式とみなされる（数値以外は、値を '#ERROR!' にする）。先頭に ' を付ければ文字のまま入る
  *   - チェックボックスの入力規則を付けた空セルは FALSE になり、getLastRow に数えられる
  *   - 範囲外の getRange、行数・列数の合わない setValues は例外になる
  *   - セルを結合すると、最初の空でない値だけが左上に残る。固定した行・列をまたぐ結合は例外になる
@@ -28,11 +29,11 @@
 
   // ---- セルに書いた値の自動変換（スプレッドシートに手で入力したのと同じ扱い） ----
   function coerce(value, format) {
-    if (value === null || value === undefined) return '';
-    if (typeof value === 'number') {
-      if (!isFinite(value)) return '#NUM!';
-      return value;
+    // 計算の間違いで出る値。何が書かれるかを当てにせず、書こうとしたら例外にする
+    if (value === null || value === undefined || Number.isNaN(value) || (isDate(value) && isNaN(value.getTime()))) {
+      throw new Error('セルに書けない値です: ' + value);
     }
+    if (typeof value === 'number') return isFinite(value) ? value : '#NUM!';
     if (typeof value === 'boolean') return value;
     if (isDate(value)) return copyValue(value);
     if (typeof value !== 'string') return String(value);
@@ -43,6 +44,7 @@
     if (/^(true|false)$/i.test(s)) return s.toLowerCase() === 'true';
     if (/^[+-]?(\d+|\d{1,3}(,\d{3})+)(\.\d+)?$/.test(s) || /^[+-]?\.\d+$/.test(s)) return Number(s.replace(/,/g, ''));
     if (/^[+-]?\d+(\.\d+)?%$/.test(s)) return Number(s.slice(0, -1)) / 100;
+    if (/^[=+]/.test(s)) return '#ERROR!';
     let m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
     if (m) {
       const d = new GasDate(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
@@ -186,6 +188,17 @@
     }
     insertRowsAfter(after, n) { this.rows_.splice(after, 0, ...Array.from({ length: n }, () => [])); this.maxRows_ += n; return this; }
     deleteRow(r) { this.rows_.splice(r - 1, 1); this.formats_.splice(r - 1, 1); this.maxRows_--; return this; }
+    deleteRows(r, n) {
+      if (!(r >= 1 && n >= 1) || r + n - 1 > this.maxRows_) throw new Error('削除する行がシートの大きさを超えています');
+      if (this.maxRows_ - n <= this.frozenRows_) throw new Error('固定していない行をすべて削除することはできません');
+      this.rows_.splice(r - 1, n); this.formats_.splice(r - 1, n); this.maxRows_ -= n; return this;
+    }
+    deleteColumns(c, n) {
+      if (!(c >= 1 && n >= 1) || c + n - 1 > this.maxCols_) throw new Error('削除する列がシートの大きさを超えています');
+      if (this.maxCols_ - n <= this.frozenCols_) throw new Error('固定していない列をすべて削除することはできません');
+      this.rows_.concat(this.formats_).forEach(row => { if (row) row.splice(c - 1, n); });
+      this.maxCols_ -= n; return this;
+    }
     clear() { this.rows_ = []; this.formats_ = []; return this; }
     clearContents() { this.rows_ = []; return this; }
     clearFormats() { this.formats_ = []; return this; }

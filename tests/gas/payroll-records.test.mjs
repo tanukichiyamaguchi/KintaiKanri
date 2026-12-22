@@ -13,6 +13,10 @@ test('勤怠や登録に誤りがある月は、理由を出して確定でき�
     assert.equal(shop.finalize('2026-11', ICHIRO, result.slip.netPay ?? 0).success, false);
   };
   refused('入社日より前、または退職日より後に出勤の記録があります', {}, shop => shop.setStaff(ICHIRO, { hire_date: '2026-11-04' }));
+  refused('入社日より前、または退職日より後に出勤の記録があります: 11/2', { work: { 2: ['', ''], 3: null } }, shop => { // 時刻がなく、実労働分だけの行
+    shop.setCell('勤怠_202611', 1, '実労働分', 60);
+    shop.setStaff(ICHIRO, { hire_date: '2026-11-04' });
+  });
   refused('同じ日の勤怠が 2 行以上あります: 11/4', {}, shop => shop.work('2026-11', ICHIRO, { 4: ['10:00', '19:00'] }));
   refused('退勤が出勤より前の時刻です: 11/4', { work: { 4: ['10:00', '05:01'] } });
   refused('勤務時間を計算できません: 11/4', { work: { 4: ['10:00', '11:00', 60, '', true] } });
@@ -88,11 +92,11 @@ test('承認した申請と出勤の時刻だけが違うときも知らせる',
 });
 
 test('月給が 0 円・円未満なら確定できない', () => {
-  for (const monthly_salary of ['', 0, 260000.5]) {
+  for (const [monthly_salary, message] of [['', '月給が登録されていません'], [0, '月給が登録されていません'], [260000.5, '月給が、円単位の数字ではありません']]) {
     const shop = november();
     shop.setStaff(ICHIRO, { monthly_salary });
     const result = shop.payroll('2026-11');
-    hasMessage(result, '月給が登録されていません');
+    hasMessage(result, message);
     assert.equal(shop.finalize('2026-11', ICHIRO, result.slip.netPay ?? 0).success, false);
   }
 });
@@ -155,6 +159,37 @@ test('歩合を保存しても、すべて消して保存しても、変わる�
   assert.equal(save(ICHIRO, []).success, true);
   assert.deepEqual(incentives(), [0, 8000]);
   assert.equal(shop.payroll('2026-11').slip.grossPay, 260000);
+});
+
+test('ほかの人の勤怠・シフト・申請・有給・歩合・税額・給与条件の履歴は、給与に混ざらない', () => {
+  const shop = createShop();
+  shop.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-01-05', monthly_salary: 208000 });
+  normalNovember(shop);
+  const before = shop.payroll('2026-11');
+  assert.deepEqual([before.slip.grossPay, before.slip.netPay, before.issues], [260000, 206806, []]);
+  shop.shift('2026-11', { '試験 一郎': weekdays('2026-11', '10:00-19:00'), '見本 花子': { ...weekdays('2026-11', '12:00-17:00'), 5: '欠勤' } });
+  shop.work('2026-11', HANAKO, { 4: ['12:00', '22:30'], 6: ['13:00', '17:00'], 8: ['10:00', '19:00'] });
+  shop.application(HANAKO, '2026-11-06', 'late_arrival', 'approved', { reasonType: 'personal', actualStart: '13:00', actualEnd: '17:00' });
+  shop.paidLeave(HANAKO, '2026-11-10');
+  shop.tax('2026-11', HANAKO, 3000, 7000, { incentives: [{ name: '店販', amount: 10000 }] });
+  shop.addRow(TABLES.payHistory, { staff_id: HANAKO, name: '見本 花子', until_month: '2026-12', monthly_salary: 200000, transportation: 9000, standard_monthly: 200000, employment_enrollment: '' });
+  const { slip, issues } = shop.payroll('2026-11');
+  assert.deepEqual(issues, []);
+  for (const key of Object.keys(before.slip)) assert.deepEqual(slip[key], before.slip[key], key);
+});
+
+test('給与条件の履歴を書いた後に保存に失敗して元に戻すとき、ほかの人の同じ月の履歴は消さない', () => {
+  const shop = createShop();
+  shop.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-01-05', monthly_salary: 208000 });
+  const raise = (staffId, monthlySalary) => shop.admin('staff/update', { staffId, monthlySalary, payFromMonth: '2026-12' });
+  assert.equal(raise(HANAKO, 210000).success, true);
+  shop.gas.evaluate(`var __cells = accountCells_; accountCells_ = function () { throw new Error('書けません'); };`);
+  assert.equal(raise(ICHIRO, 270000).success, false);
+  const rows = () => shop.gas.rows('給与条件の履歴').map(r => [r['スタッフID'], r['この月分まで'].slice(0, 7), r['月給']]);
+  assert.deepEqual(rows(), [[HANAKO, '2026-11', 208000]]);
+  shop.gas.evaluate('accountCells_ = __cells');
+  assert.equal(raise(ICHIRO, 270000).success, true);
+  assert.deepEqual(rows(), [[HANAKO, '2026-11', 208000], [ICHIRO, '2026-11', 260000]]);
 });
 
 /** 11 月〜翌年 3 月の各月に使われる [月給, 交通費, 標準報酬月額, 雇用保険]。 */

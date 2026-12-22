@@ -1,0 +1,189 @@
+// シートの見出し（1 行目）の文字が変えられたとき: その列を空とみなして違う金額・日数にせず、直す見出しを知らせて止める。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createShop, normalNovember, weekdays, ICHIRO, HANAKO, TABLES } from './shop.mjs';
+
+const NAME = '試験 一郎';
+const hanako = {
+  staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-06-01',
+  monthly_salary: 240000, birth_date: '1980-04-10', standard_monthly: 240000,
+};
+const header = (shop, sheet) => shop.gas.values(sheet)[0];
+/** 見出しを 1 つだけ書き換える（戻り値: 元に戻す関数）。 */
+function rename(shop, sheet, from, to = from + '（変更）') {
+  const column = header(shop, sheet).indexOf(from) + 1;
+  assert.ok(column, `${sheet} に、見出し「${from}」がない`);
+  shop.gas.evaluate(`void __book.getSheetByName('${sheet}').getRange(1, ${column}).setValue('${to}')`);
+  return () => rename(shop, sheet, to, from);
+}
+/** その見出しを直すように、断られたか。 */
+const refused = (reply, sheet, name) => {
+  assert.equal(reply.success, false, `${sheet}「${name}」: 断られない`);
+  assert.match(reply.error, new RegExp(`シート「${sheet}」の 1 行目に、見出し「${name}」が見つかりません。見出しを元に戻してください`));
+};
+const month = shop => shop.admin('payroll/month', { year: 2026, month: 11 });
+
+/** 給与計算に使うシートと見出し。 */
+const PAYROLL_HEADERS = {
+  'スタッフマスター': ['スタッフID', '氏名', '月給', '交通費', '入社日', 'ステータス', '生年月日', '標準報酬月額', '退職日', '雇用保険'],
+  '給与設定': ['適用開始月', '年間休日数', '1日の所定労働分', '変形労働時間制', '日割りの方法'],
+  '保険料率': ['適用開始日', '健康保険料率', '介護保険料率', '厚生年金料率', '雇用保険料率'],
+  '給与条件の履歴': ['スタッフID', 'この月分まで', '月給', '交通費', '標準報酬月額', '雇用保険'],
+  '勤怠申請': ['スタッフID', '日付', '種別', '理由区分', '予定開始時刻', '予定終了時刻', '実績開始時刻', '実績終了時刻', 'ステータス'],
+  '有給休暇': ['スタッフID', '取得希望日', 'ステータス'],
+  '月次提出': ['スタッフID', '対象年月', 'ステータス'],
+  '勤怠_202610': ['日付', 'スタッフID', '出勤', '退勤', '休憩分', '休憩手動', '実労働分'],
+  '勤怠_202611': ['日付', 'スタッフID', '出勤', '退勤', '休憩分', '休憩手動', '実労働分'],
+  '歩合_202611': ['スタッフID', '項目', '金額'],
+  '税額_202611': ['スタッフID', '所得税', '住民税', '年末調整', '課税対象額'],
+};
+
+/** 給与計算に使うシートのすべてに、行がある 11 月。 */
+function fullNovember() {
+  const shop = createShop();
+  shop.addStaff(hanako);
+  shop.addRow(TABLES.rates, {
+    effective_date: '2026-04', health_insurance_rate: 4.925, nursing_insurance_rate: 0.81, pension_rate: 9.15,
+    employment_insurance_rate: 0.5, child_support_rate: 0.115,
+  });
+  shop.shift('2026-11', { [NAME]: { ...weekdays('2026-11', '10:00-19:00'), 5: '有給' } });
+  shop.work('2026-10', ICHIRO, { 30: ['10:00', '19:00'] });
+  shop.work('2026-11', ICHIRO, weekdays('2026-11', ['10:00', '19:00'], [5]));
+  shop.application(ICHIRO, '2026-11-09', 'overtime', 'rejected', {});
+  shop.admin('paid-leave/overview'); // 「有給」を登録する
+  shop.approveMonth(ICHIRO, '2026-11');
+  assert.equal(shop.admin('staff/update', { staffId: ICHIRO, transportation: 5000, payFromMonth: '2026-12' }).success, true);
+  shop.tax('2026-11', ICHIRO, 5000, 10000, { incentives: [{ name: '指名', amount: 3000 }] });
+  return shop;
+}
+
+test('給与計算: 使うシートの見出しが 1 つでも変わっていれば、金額を出さず、確定もしない。戻せば同じ金額になる', () => {
+  const shop = fullNovember();
+  const before = month(shop);
+  assert.equal(before.success, true);
+  const { netPay } = shop.payroll('2026-11').slip;
+  for (const [sheet, names] of Object.entries(PAYROLL_HEADERS)) {
+    for (const name of names) {
+      const restore = rename(shop, sheet, name);
+      refused(month(shop), sheet, name);
+      refused(shop.finalize('2026-11', ICHIRO, netPay), sheet, name);
+      restore();
+    }
+  }
+  assert.deepEqual(month(shop), before);
+  // 子育て支援金率は、前の版のシートには無い列なので、率が入っていないことで気づく
+  rename(shop, '保険料率', '子育て支援金率');
+  assert.match(shop.finalize('2026-11', ICHIRO, netPay).error, /子ども・子育て支援金は、本人負担分の率を/);
+  assert.equal(shop.gas.hasSheet('給与_202611'), false);
+});
+
+test('確定した給与: 給与シートの見出しが変わっていれば、明細を出さず、その月の勤怠も変えさせない（確定が消えたことにならない）', () => {
+  const shop = createShop();
+  normalNovember(shop);
+  assert.equal(shop.finalize('2026-11').success, true);
+  const slip = () => shop.admin('payroll/payslip', { year: 2026, month: 11, staffId: ICHIRO });
+  const edit = () => shop.admin('attendance/bulk-save', {
+    staffId: ICHIRO, year: 2026, month: 11, editorRole: 'admin', reason: '打刻もれ', rows: [{ date: '2026-11-02', clockIn: '09:00', clockOut: '19:00' }],
+  });
+  assert.equal(slip().data.slip.netPay, 206806);
+  for (const name of header(shop, '給与_202611')) {
+    const restore = rename(shop, '給与_202611', name);
+    refused(slip(), '給与_202611', name);
+    refused(month(shop), '給与_202611', name);
+    refused(edit(), '給与_202611', name);
+    restore();
+  }
+  assert.equal(slip().data.slip.netPay, 206806);
+  assert.match(edit().error, /確定済みのため、変更できません/);
+});
+
+test('有給: 有給のシートの見出しが変わっている間は、付与もシフト表からの登録もしない（毎日くり返して、残日数がずれない）', () => {
+  const shop = createShop({ now: '2026-12-10 12:00' });
+  shop.setStaff(ICHIRO, { hire_date: '2026-01-14', paid_leave_balance: 0 });
+  shop.shift('2026-12', { [NAME]: { 24: '有給' } });
+  const overview = () => shop.admin('paid-leave/overview');
+  const state = () => [shop.gas.rows('スタッフマスター')[0]['有給残日数'], shop.gas.rows('有給休暇').length, shop.gas.rows('有給付与履歴').length];
+  assert.equal(overview().success, true);
+  assert.deepEqual(state(), [9, 1, 1]); // 10 日付与 − 1 日
+  let day = 10;
+  for (const [sheet, names] of [['有給休暇', ['ID', 'スタッフID', '取得希望日', 'ステータス']], ['有給付与履歴', ['ID', 'スタッフID', '区分', '対象日', '日数', '付与回数']]]) {
+    for (const name of names) {
+      const restore = rename(shop, sheet, name);
+      shop.now(`2026-12-${++day} 12:00`);
+      refused(overview(), sheet, name);
+      refused(shop.admin('paid-leave/register', { staffId: ICHIRO, leaveDate: '2026-12-28' }), sheet, name);
+      assert.deepEqual(state(), [9, 1, 1], `${sheet}「${name}」`);
+      restore();
+    }
+  }
+  shop.shift('2026-12', { [NAME]: { 24: '有給', 28: '有給' } });
+  shop.now('2026-12-21 12:00');
+  assert.equal(overview().success, true);
+  assert.deepEqual(state(), [8, 2, 1]); // 戻したら、また動く
+});
+
+test('スタッフの保存: 見出しが変わっていれば断り、同じ意味の列を足さない（ほかの人の交通費などが、空になったことにならない）', () => {
+  const shop = createShop();
+  shop.setStaff(ICHIRO, { transportation: 5000 });
+  for (const name of ['氏名', '交通費', '雇用保険']) {
+    const restore = rename(shop, 'スタッフマスター', name);
+    const headers = header(shop, 'スタッフマスター');
+    refused(shop.admin('staff/update', { staffId: ICHIRO, birthDate: '1995-05-10' }), 'スタッフマスター', name);
+    refused(shop.staff('auth/register', { name: '見本 花子', email: 'hanako@example.com', password: 'staff-pass' }), 'スタッフマスター', name);
+    assert.deepEqual(header(shop, 'スタッフマスター'), headers);
+    restore();
+  }
+  assert.equal(shop.admin('staff/update', { staffId: ICHIRO, birthDate: '1995-05-10' }).success, true);
+  assert.deepEqual(shop.gas.rows('スタッフマスター').map(r => [r['交通費'], r['生年月日']]), [[5000, '1995-05-10 00:00']]);
+});
+
+test('設定の保存: 給与設定・保険料率・給与条件の履歴の見出しが変わっていれば断り、列を足さない', () => {
+  const shop = fullNovember();
+  const rates = { effectiveMonth: '2026-04', health: 4.925, childSupport: 0.115, nursing: 0.81, pension: 9.15, employment: 0.5 };
+  const saves = {
+    '給与設定': ['年間休日数', () => shop.settings()],
+    '保険料率': ['健康保険料率', () => shop.admin('payroll/rates/save', rates)],
+    '給与条件の履歴': ['月給', () => shop.admin('staff/update', { staffId: ICHIRO, monthlySalary: 270000, payFromMonth: '2027-01' })],
+  };
+  for (const [sheet, [name, save]] of Object.entries(saves)) {
+    const restore = rename(shop, sheet, name);
+    const table = shop.gas.values(sheet);
+    refused(save(), sheet, name);
+    assert.deepEqual(shop.gas.values(sheet), table);
+    restore();
+    assert.equal(save().success, true, sheet);
+  }
+});
+
+test('前の版で作ったシート: まだ無い列は変えられた見出しとみなさず、保存するときに足す', () => {
+  const shop = createShop();
+  const columns = (sheet, count) => shop.gas.setSheet(sheet, shop.gas.values(sheet).map(row => row.slice(0, count)));
+  columns('スタッフマスター', 11); // 標準報酬月額・退職日・雇用保険が無い
+  const oldSalary = [
+    'スタッフID', '氏名', '基本給', '総労働時間', '残業時間', '深夜時間', '休日労働時間', '残業手当', '深夜手当', '休日手当', '交通費', 'インセンティブ',
+    '総支給', '遅刻控除', '早退控除', '健康保険料', '介護保険料', '厚生年金', '雇用保険料', '所得税', '住民税', '控除合計', '差引支給額',
+  ];
+  shop.gas.setSheet('給与_202611', [oldSalary, oldSalary.map((name, i) => [ICHIRO, NAME][i] ?? 1000 * i)]);
+  shop.shift('2026-11', { [NAME]: weekdays('2026-11', '10:00-19:00') });
+  shop.work('2026-11', ICHIRO, weekdays('2026-11', ['10:00', '19:00']));
+  shop.approveMonth(ICHIRO, '2026-11');
+  shop.gas.setSheet('税額_202611', [['スタッフID', '氏名', '所得税', '住民税', '更新日時'], [ICHIRO, NAME, 5000, 10000, '']]);
+  assert.match(shop.payroll('2026-11').issues.map(x => x.message).join(), /標準報酬月額が登録されていません/);
+  assert.equal(shop.admin('staff/update', { staffId: ICHIRO, standardMonthly: 260000, payFromMonth: '2026-11' }).success, true);
+  assert.deepEqual(header(shop, 'スタッフマスター').slice(10), ['生年月日', '標準報酬月額', '退職日', '雇用保険']);
+  assert.equal(shop.finalize('2026-11', ICHIRO, 206806).success, true);
+  assert.deepEqual(shop.gas.rows('給与_202611').map(r => [r['ステータス'], r['差引支給額']]), [['', 22000], ['確定', 206806]]);
+});
+
+test('打刻と勤怠の保存は、関係のない見出しが変わっていても止めない', () => {
+  const shop = createShop({ now: '2026-12-10 10:00' });
+  rename(shop, 'スタッフマスター', '交通費');
+  rename(shop, '編集履歴', '旧値');
+  assert.equal(shop.staff('clock', { staffId: ICHIRO, type: 'clock_in', timestamp: '2026-12-10T10:00:00+09:00' }).success, true);
+  assert.equal(shop.admin('attendance/bulk-save', {
+    staffId: ICHIRO, year: 2026, month: 12, editorRole: 'admin', reason: '打刻もれ', rows: [{ date: '2026-12-09', clockIn: '10:00', clockOut: '19:00' }],
+  }).success, true);
+  assert.deepEqual(shop.gas.rows('編集履歴').map(r => [r['フィールド'], r['旧値（変更）'], r['旧値'], r['新値']]), [
+    ['出勤', '', '', '10:00'], ['退勤', '', '', '19:00'], ['休憩分', '', '0', '60'],
+  ]);
+});

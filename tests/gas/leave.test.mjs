@@ -1,7 +1,7 @@
 // 有給（付与・時効・承認・シフト表の「有給」・入社日からの数え直し）のテスト。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createShop, normalNovember, weekdays, ICHIRO } from './shop.mjs';
+import { createShop, weekdays, ICHIRO } from './shop.mjs';
 
 const NAME = '試験 一郎';
 const detail = (shop, staffId = ICHIRO) => shop.admin('staff/detail', {}, { staffId }).data;

@@ -72,11 +72,11 @@ export function createGas(options = {}) {
       return result;
     },
     hasSheet: name => evaluate(`!!__book.getSheetByName(${JSON.stringify(name)})`),
-    /** シートの中身を、日付は 'YYYY-MM-DD HH:mm' の文字列にして返す。 */
+    /** シートの中身を、日付は 'YYYY-MM-DD HH:mm' の文字列にして返す。シートがなければ失敗（名前の打ち間違いに気づくように）。 */
     values(name) {
       return JSON.parse(evaluate(`(function () {
         const s = __book.getSheetByName(${JSON.stringify(name)});
-        if (!s) return 'null';
+        if (!s) throw new Error('シートがない: ' + ${JSON.stringify(name)});
         return JSON.stringify(s.getDataRange().getValues().map(function (row) {
           return row.map(function (v) { return v instanceof Date ? Utilities.formatDate(v, 'Asia/Tokyo', 'yyyy-MM-dd HH:mm') : v; });
         }));
@@ -84,7 +84,7 @@ export function createGas(options = {}) {
     },
     /** 1 行目を見出しとして、行をオブジェクトの配列で返す。 */
     rows(name) {
-      const [head, ...body] = gas.values(name) || [[]];
+      const [head, ...body] = gas.values(name);
       return body.map(r => Object.fromEntries(head.map((h, i) => [h, r[i]])));
     },
     /** シートを作り直して値を書く（文字列は本物のシートと同じ規則で日付などに変わる。空の行も、そのまま残る）。 */
