@@ -87,13 +87,13 @@ export function createGas(options = {}) {
       const [head, ...body] = gas.values(name) || [[]];
       return body.map(r => Object.fromEntries(head.map((h, i) => [h, r[i]])));
     },
-    /** シートを作り直して値を書く（文字列は本物のシートと同じ規則で日付などに変わる）。 */
+    /** シートを作り直して値を書く（文字列は本物のシートと同じ規則で日付などに変わる。空の行も、そのまま残る）。 */
     setSheet(name, table) {
       evaluate(`(function () {
         const t = ${JSON.stringify(table)};
         let s = __book.getSheetByName(${JSON.stringify(name)});
         if (s) s.clear(); else s = __book.insertSheet(${JSON.stringify(name)});
-        t.forEach(function (row) { s.appendRow(row); });
+        t.forEach(function (row, i) { s.getRange(i + 1, 1, 1, row.length).setValues([row]); });
       })()`);
     },
     appendRow(name, row) { evaluate(`getOrCreateSheet(${JSON.stringify(name)}).appendRow(${JSON.stringify(row)})`); },

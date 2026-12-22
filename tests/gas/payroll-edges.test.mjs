@@ -186,6 +186,9 @@ test('15 歳になるのは誕生日の前日。それより前の月は、生�
 
 test('交通費が空欄なら 0 円。その月に 1 日も在籍していなければ、金額を出さない', () => {
   assert.deepEqual(issuesOf({}, { transportation: '' }), []);
+  const noCommute = november();
+  noCommute.setStaff(ICHIRO, { transportation: '' });
+  assert.deepEqual([noCommute.payroll('2026-11').slip.transportation, noCommute.payroll('2026-11').slip.netPay], [0, 206806]);
   const slipOf = (hire_date, work) => {
     const shop = november({ work });
     shop.setStaff(ICHIRO, { hire_date });
@@ -223,6 +226,8 @@ test('欠勤が半分以上の月の注意: 半分ちょうどから出し、働
 
 test('税額: 未入力なら、入力されていないことだけを知らせる。年末調整の欄が空なら 0 円', () => {
   assert.deepEqual(issuesOf({ tax: null }), [['error', '所得税・住民税が入力されていません（0 以上の数字で入れてください）']]);
+  assert.deepEqual(november({ tax: null }).payroll('2026-11').inputs,
+    { entered: false, incentives: [], incomeTax: 0, residentTax: 0, yearEndAdjustment: 0, incentive: 0 });
   const shop = november();
   shop.setCell('税額_202611', 1, '年末調整', '');
   const { slip, issues } = shop.payroll('2026-11');
@@ -414,9 +419,11 @@ test('保険料率は、範囲の端の値まで登録できる。シートの�
     assert.deepEqual(around.map(v => save({ [key]: v }).success), [false, true, true, false], key);
   }
   assert.equal(save({ health: 9.9 }).error, '健康保険は、本人負担分の率を 4〜6 %（小数第 3 位まで）で入力してください');
-  // 4.001 × 1000 は、計算機の中では 4001.0000000000005 になる
-  assert.equal(save({ effectiveMonth: '2026-10', health: 4.001 }).success, true);
-  assert.equal(shop.payroll('2026-11').slip.healthInsurance, 10403); // 260,000 × 4.001% = 10,402.6
+  // 計算機の中では、4.001 × 1000 は 4001.0000000000005 に、4.004 × 1000 は 4003.9999999999995 になる
+  for (const [health, yen] of [[4.001, 10403], [4.004, 10410]]) { // 260,000 × 4.001% = 10,402.6、× 4.004% = 10,410.4
+    assert.equal(save({ effectiveMonth: '2026-10', health }).success, true);
+    assert.equal(shop.payroll('2026-11').slip.healthInsurance, yen);
+  }
 
   const blank = november();
   blank.addRow(TABLES.rates, { effective_date: '2026-10', health_insurance_rate: 4.925, child_support_rate: 0.115, nursing_insurance_rate: '', pension_rate: 9.15, employment_insurance_rate: 0.5 });
@@ -462,12 +469,35 @@ test('登録した行には、だれの分か・いつ・だれが変えたか�
   for (const name of ['税額_202611', '給与設定', '保険料率', '給与条件の履歴']) assert.ok(first(name)['更新日時'], name);
 });
 
-test('読み取れない月給を正しく直すだけなら、何月分からかを聞かず、前の月もその額で計算する', () => {
+test('読み取れない給与条件を正しく直すだけなら、何月分からかを聞かず、前の月もその内容で計算する', () => {
+  for (const [wrong, right, key, value] of [
+    [{ monthly_salary: '26万円' }, { monthlySalary: 260000 }, 'baseSalary', 260000],
+    [{ transportation: '1万円' }, { transportation: 10000 }, 'transportation', 10000],
+    [{ standard_monthly: '26万円' }, { standardMonthly: 260000 }, 'healthInsurance', 12805], // 260,000 × 4.925%
+    [{ employment_enrollment: 'なし' }, { employmentEnrollment: '未加入' }, 'employmentInsurance', 0],
+  ]) {
+    const shop = november();
+    shop.setStaff(ICHIRO, wrong);
+    assert.ok(messages(shop.payroll('2026-11'), 'error').length, key);
+    assert.equal(shop.admin('staff/update', { staffId: ICHIRO, ...right }).success, true, key);
+    assert.deepEqual(shop.gas.rows('給与条件の履歴'), [], key);
+    assert.deepEqual([shop.payroll('2026-11').slip[key], messages(shop.payroll('2026-11'), 'error')], [value, []], key);
+  }
+});
+
+test('前からあるスタッフマスターに、標準報酬月額・雇用保険・退職日の列がなくても、変更と計算ができる', () => {
   const shop = november();
-  shop.setStaff(ICHIRO, { monthly_salary: '26万円' });
-  assert.equal(shop.admin('staff/update', { staffId: ICHIRO, monthlySalary: 260000 }).success, true);
+  const [head, row] = shop.gas.values('スタッフマスター');
+  const kept = head.map((_, i) => i).filter(i => !['標準報酬月額', '雇用保険', '退職日'].includes(head[i]));
+  assert.equal(head.length - kept.length, 3);
+  shop.gas.setSheet('スタッフマスター', [head, row].map(cells => kept.map(i => cells[i])));
+  const update = values => shop.admin('staff/update', { staffId: ICHIRO, ...values }).success;
+  assert.equal(update({ email: 'new@example.com', transportation: 0, employmentEnrollment: '', retireDate: '' }), true);
+  assert.deepEqual(messages(shop.payroll('2026-11'), 'error'),
+    ['標準報酬月額が登録されていません（スタッフ管理）。仮に 260,000 円として社会保険料を計算しています']);
+  assert.equal(update({ standardMonthly: 260000 }), true);
+  assert.deepEqual([messages(shop.payroll('2026-11'), 'error'), shop.payroll('2026-11').slip.netPay], [[], 206806]);
   assert.deepEqual(shop.gas.rows('給与条件の履歴'), []);
-  assert.equal(shop.payroll('2026-11').slip.netPay, 206806);
 });
 
 // ------------------------------------------------------------
