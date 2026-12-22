@@ -696,7 +696,7 @@ const HEADER_LABEL_TO_KEYS = (function () {
   return out;
 })();
 
-// Convert sheet data to array of objects
+/** シートの 2 行目からを、1 行ずつのオブジェクトにする。中身を消しただけの空の行は、記録ではないので入れない（行の番号とは対応しない）。 */
 function sheetToObjects(sheet) {
   if (!sheet) return [];
   const data = sheet.getDataRange().getValues();
@@ -705,7 +705,8 @@ function sheetToObjects(sheet) {
   const headers = data[0] || [];
   // ヘッダー行が完全に空なら（=シート初期化失敗）空配列を返す
   if (!headers.length || headers.every(h => h === '' || h == null)) return [];
-  return data.slice(1).map(row => rowToObject_(headers, row));
+  const isFilled = v => v !== null && v !== undefined && String(v).trim() !== '';
+  return data.slice(1).filter(row => row.some(isFilled)).map(row => rowToObject_(headers, row));
 }
 
 // シートの 1 行（値の配列）を、英語キーのオブジェクトに変換する。
@@ -2459,9 +2460,9 @@ function handleUpdatePaidLeaveStatus(body) {
 function paidLeaveDayProblem_(staff, ymd, byStaff) {
   const locked = payrollLockError_(staff.staff_id, ymd.slice(0, 7), byStaff);
   if (byStaff && locked) return locked;
-  const hired = toYmdString_(staff.hire_date);
-  const retired = toYmdString_(staff.retire_date);
-  if ((hired && ymd < hired) || (retired && ymd > retired)) return '入社日より前、または退職日より後の日は、有給にできません';
+  if (!isEmployedOn_(ymd, toYmdString_(staff.hire_date), toYmdString_(staff.retire_date))) {
+    return '入社日より前、または退職日より後の日は、有給にできません';
+  }
   const worked = readSheetRows_(attendanceSheetName_(Number(ymd.slice(0, 4)), Number(ymd.slice(5, 7)))).some(function (r) {
     return String(r.staff_id) === String(staff.staff_id) && formatDateOnly_(r.date) === ymd && (r.clock_in || attendanceFacts_(r).workMinutes > 0);
   });
@@ -3213,7 +3214,7 @@ function removeShiftRequestOffDays_(staffId, ymd) {
     if (toYmdString_(data[i][dIdx]) !== ymd) continue;
     const raw = stIdx === -1 ? '' : data[i][stIdx];
     const status = REVERSE_ENUM_LABEL_MAP[raw] || raw || 'pending';
-    if (status === 'rejected') continue; // 却下の記録は残す
+    if (isDeclined_(status)) continue; // 却下・取消の記録は残す
     rowsToDelete.push(i + 1);
   }
   rowsToDelete.sort(function (a, b) { return b - a; }).forEach(function (r) { sheet.deleteRow(r); });
@@ -3447,7 +3448,7 @@ function collectShiftWindow_(nameToId, todayYmd) {
 function shiftPaidLeaveSkipReason_(staff, ymd, records) {
   // 管理者が却下・取り消した日は、管理者の判断を優先する（シフト表が変わって自動で取り消した日は、また登録する）
   const isPending = records.some(function (r) { return r.status === 'pending'; });
-  if (!isPending && records.some(function (r) { return r.status === 'rejected' && r.remarks.indexOf(SHIFT_PAID_LEAVE_CANCEL_MARK) !== 0; })) return 'rejected';
+  if (!isPending && records.some(function (r) { return isDeclined_(r.status) && r.remarks.indexOf(SHIFT_PAID_LEAVE_CANCEL_MARK) !== 0; })) return 'rejected';
   return paidLeaveDayProblem_(staff, ymd);
 }
 
@@ -4131,13 +4132,25 @@ function handleGetMonthlyShifts(params) {
   return { success: true, data: { exists: result.exists, shifts: result.shifts } };
 }
 
-/** GET shifts/staff-month?staffId=&year=&month= → 当該スタッフの月次シフト */
+/**
+ * GET shifts/staff-month?staffId=&year=&month= → 当該スタッフの月次シフト。
+ * outsideDates は、在籍していない日（入社日より前・退職日より後）。予定が書いてあっても shifts には入れない（欠勤の申請などを求めないため）。
+ */
 function handleGetStaffMonthShifts(params) {
   const { staffId } = params;
   const year = parseInt(params.year, 10);
   const month = parseInt(params.month, 10);
   if (!staffId || !year || !month || month < 1 || month > 12) return { success: false, error: '必須パラメータが不正または不足しています' };
-  const result = readShiftSheet_(year, month);
+  const staffRows = readSheetRows_(SHEETS.STAFF_MASTER);
+  const result = readShiftSheet_(year, month, staffIdsByName_(staffRows));
+  const staff = staffRows.find(function (s) { return s.staff_id === staffId; }) || {};
+  const hired = toYmdString_(staff.hire_date);
+  const retired = toYmdString_(staff.retire_date);
+  const outsideDates = [];
+  for (let d = 1; d <= daysInMonth_(year, month); d++) {
+    const date = year + '-' + pad2_(month) + '-' + pad2_(d);
+    if (!isEmployedOn_(date, hired, retired)) outsideDates.push(date);
+  }
   // 承認済みの有給の日は、シフト表に「有給」と書いていなくても有給として返し、申請が承認待ちの日には印を付ける
   // （欠勤の申請を求めないため）
   const prefix = year + '-' + pad2_(month) + '-';
@@ -4153,7 +4166,14 @@ function handleGetStaffMonthShifts(params) {
   }).map(function (s) {
     return pending.indexOf(s.date) === -1 ? s : Object.assign({}, s, { paidLeavePending: true });
   });
-  return { success: true, data: { exists: result.exists, shifts: shifts.concat(leaves) } };
+  return {
+    success: true,
+    data: {
+      exists: result.exists,
+      shifts: shifts.concat(leaves).filter(function (s) { return outsideDates.indexOf(s.date) === -1; }),
+      outsideDates: outsideDates,
+    },
+  };
 }
 
 /**
@@ -4807,22 +4827,16 @@ function handleChangePassword(body) {
   });
 }
 
+/** メールアドレス（emailKey_ の形）が同じスタッフか管理者と、その行。いなければ null。 */
 function findUserByEmail_(email) {
-  const staffSheet = getOrCreateSheet(SHEETS.STAFF_MASTER);
-  const staffData = sheetToObjects(staffSheet);
-  for (let i = 0; i < staffData.length; i++) {
-    if (String(staffData[i].email || '').toLowerCase() === email) {
-      return { user: staffData[i], sheet: staffSheet, rowIndex: i + 2, kind: 'staff' };
-    }
-  }
-  const adminSheet = getOrCreateSheet(SHEETS.ADMINS);
-  const adminData = sheetToObjects(adminSheet);
-  for (let i = 0; i < adminData.length; i++) {
-    if (String(adminData[i].email || '').toLowerCase() === email) {
-      return { user: adminData[i], sheet: adminSheet, rowIndex: i + 2, kind: 'admin' };
-    }
-  }
-  return null;
+  const find = function (name, kind) {
+    const sheet = getOrCreateSheet(name);
+    const values = sheet.getDataRange().getValues();
+    const users = values.map(function (row) { return rowToObject_(values[0], row); });
+    const index = users.findIndex(function (u, i) { return i > 0 && emailKey_(u.email) === email; });
+    return index === -1 ? null : { user: users[index], sheet: sheet, rowIndex: index + 1, kind: kind };
+  };
+  return find(SHEETS.STAFF_MASTER, 'staff') || find(SHEETS.ADMINS, 'admin');
 }
 
 function handleListAdmins() {
@@ -6318,8 +6332,8 @@ function submitShiftRequestCore_(body) {
     let values = null;
     if (e.status === 'approved') {
       values = { remarks: note }; // 承認済みの日はそのまま。備考だけを反映する
-    } else if (e.status === 'rejected') {
-      // 却下された日をもう一度希望したときだけ、承認待ちに戻す
+    } else if (isDeclined_(e.status)) {
+      // 却下・取消の日をもう一度希望したときだけ、承認待ちに戻す
       if (isWanted) values = { status: 'pending', rejection_reason: '', reviewed_at: '', reviewed_by: '', submitted_at: now, remarks: note };
     } else if (isWanted) {
       values = { submitted_at: now, remarks: note };
@@ -6335,6 +6349,15 @@ function submitShiftRequestCore_(body) {
       status: 'pending', submitted_at: now, remarks: note,
     };
   });
+
+  // 備考は希望休の行に書く。書く行がなく、却下・取消の日の行にも同じ備考がなければ、消えてしまうので断る
+  const isNoteKept = updates.length || added.length || Object.keys(existingByDate).some(function (dateKey) {
+    const e = existingByDate[dateKey];
+    return isDeclined_(e.status) && String(data[e.rowIndex - 1][findHeaderIndex_(headers, 'remarks')]) === remarks;
+  });
+  if (remarks.trim() && !isNoteKept) {
+    return { success: false, error: '希望休の日がないと、備考は残りません。希望休の日を選ぶか、備考を消してから送信してください（伝えたいことは、管理者に直接伝えてください）' };
+  }
 
   // 希望休と有給は、全部書けたときだけ残す（片方だけが変わらないように）
   const table = { sheet: sheet, headers: headers };
@@ -6431,9 +6454,9 @@ function handleListShiftRequests(params) {
       reviewedBy: r.reviewed_by || undefined,
       rejectionReason: r.rejection_reason || undefined,
     });
-    // 却下された行には、その後に送った備考を書かないので、ほかの行があるときは、ほかの行の備考を出す
-    const isOld = r.status === 'rejected' && filtered.some(function (o) {
-      return o.status !== 'rejected' && o.staff_id === r.staff_id && formatYearMonthValue_(o.target_year_month) === ym;
+    // 却下・取消の行には、その後に送った備考を書かないので、ほかの行があるときは、ほかの行の備考を出す
+    const isOld = isDeclined_(r.status) && filtered.some(function (o) {
+      return !isDeclined_(o.status) && o.staff_id === r.staff_id && formatYearMonthValue_(o.target_year_month) === ym;
     });
     if (r.remarks && !groups[key].remarks && !isOld) groups[key].remarks = r.remarks;
     const submitted = toIsoString_(r.submitted_at);

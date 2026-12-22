@@ -169,7 +169,7 @@ function attendanceFacts_(row) {
   const cell = row && row.break_minutes !== undefined ? row.break_minutes : '';
   const sheetBreak = cell === '' ? '' : (cell instanceof Date ? NaN : Number(cell));
   const facts = {
-    clockIn: clockIn, clockOut: clockOut, breakMinutes: breakMinutes, sheetBreak: sheetBreak,
+    clockIn: clockIn, clockOut: clockOut, breakMinutes: breakMinutes, breakIsManual: entry.breakMinutesIsManual, sheetBreak: sheetBreak,
     workMinutes: 0, nightMinutes: 0, timeError: '',
   };
   const readable = function (t) { return !t || /^([01]\d|2[0-3]):[0-5]\d$/.test(t); };
@@ -271,12 +271,22 @@ function loadPayrollSource_(year, month) {
 
 /** 承認も却下もされていない申請・有給か。状態が空欄や、読めない書き方の行も、確かめるまでは承認待ちとみなす。 */
 function isWaiting_(row) {
-  return ['approved', 'rejected', 'cancelled'].indexOf(row.status) === -1;
+  return row.status !== 'approved' && !isDeclined_(row.status);
+}
+
+/** 承認しないと決まった状態か（却下と、管理者がシートに書いた「取消」）。 */
+function isDeclined_(status) {
+  return status === 'rejected' || status === 'cancelled';
 }
 
 /** 申請・有給・希望休の状態。isWaiting_ の行は 'pending'（画面にも承認待ちとして出し、そこで承認か却下をしてもらう）。 */
 function reviewStatusOf_(row) {
   return isWaiting_(row) ? 'pending' : row.status;
+}
+
+/** 在籍している日か（日付はどれも YYYY-MM-DD。未登録の入社日・退職日は空文字）。 */
+function isEmployedOn_(date, hired, retired) {
+  return !(hired && date < hired) && !(retired && date > retired);
 }
 
 /** 月初の週の日曜日から月末まで、1 日ずつの予定・実績・申請・有給（inMonth が false の日は前月）。 */
@@ -322,7 +332,7 @@ function buildWorkDays_(src, staff) {
       inMonth: n >= 1,
       dailyMinutes: dailyMinutesOf(n >= 1 ? src.settings : src.previousSettings), // その日の「1 日の所定労働時間」
       past: date < src.today,
-      employed: !(hired && date < hired) && !(retired && date > retired),
+      employed: isEmployedOn_(date, hired, retired),
       duplicated: rows.length > 1,
       remarks: attendanceEntryFromRow_(rows[0]).remarks.trim(),
       shift: shift,
@@ -509,7 +519,12 @@ function judgeWorkDay_(d) {
     r.extra = Math.max(0, beyond - d.overtime);
     r.inPlan = Math.max(0, d.overtime - beyond);
   }
-  const overShift = d.planned ? d.workMinutes - d.planned.minutes : beyond;
+  // 休憩が予定より短い分には、残業の申請を求めない（自動の休憩なら申請するものがなく、手で入れた休憩なら「休憩相違」で承認する）
+  const plannedBreak = d.planned ? minutesBetween_(d.planned.start, d.planned.end) - d.planned.minutes : 0;
+  const deviation = approved('break_deviation');
+  const agreedBreak = !d.breakIsManual ? d.breakMinutes
+    : (deviation && deviation.actual_break_min !== '' ? Number(deviation.actual_break_min) : plannedBreak);
+  const overShift = d.planned ? d.workMinutes - d.planned.minutes - Math.max(0, plannedBreak - agreedBreak || 0) : beyond;
   if (overShift > 0 && !approved('overtime') && !approved('extra_work') && !approved('shift_change')) {
     issue('warning', '残業・シフト外勤務の申請が承認されていません（働いた時間なので、手当は計算に入れています）', overShift + '分');
   }

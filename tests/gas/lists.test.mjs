@@ -132,8 +132,54 @@ test('シフトの一覧（スタッフ）: 承認済みの有給の日は、シ
   assert.deepEqual(shifts.filter(s => s.isPaidLeave), [
     { staffId: ICHIRO, staffName: '', date: '2026-12-24', isOff: true, isPaidLeave: true, isTentative: false, rawCell: '有給' },
   ]);
-  assert.deepEqual(mine('2027', '2').data, { exists: false, shifts: [] });
+  assert.deepEqual(mine('2027', '2').data, { exists: false, shifts: [], outsideDates: [] });
   for (const args of [['', '12'], ['2026', ''], ['2026', '13'], ['2026', '-1'], ['2026', '12', '']]) assert.equal(mine(...args).success, false, args.join(' '));
+});
+
+test('シフトの一覧（スタッフ）: 入社日より前・退職日より後の日は、予定が書いてあっても返さず、在籍していない日として返す', () => {
+  const shop = createShop({ now: '2026-12-31 12:00' });
+  shop.shift('2026-12', { [NAME]: weekdays('2026-12', '10:00-19:00') });
+  shop.paidLeave(ICHIRO, '2026-12-08');
+  const mine = values => {
+    shop.setStaff(ICHIRO, values);
+    const { shifts, outsideDates } = shop.staff('shifts/staff-month', undefined, { staffId: ICHIRO, year: 2026, month: 12 }).data;
+    return [shifts, outsideDates.map(date => ({ date }))].map(days => days.map(d => Number(d.date.slice(8))));
+  };
+  const range = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+  assert.deepEqual(mine({ hire_date: '2026-12-10', retire_date: '2026-12-16' }), [range(10, 16), [...range(1, 9), ...range(17, 31)]]);
+  assert.deepEqual(mine({ hire_date: '2026-12-29', retire_date: '' }), [[29, 30, 31], range(1, 28)]);
+  assert.deepEqual(mine({ hire_date: '', retire_date: '2026-12-01' }), [[1], range(2, 31)]);
+  assert.deepEqual(mine({ hire_date: '2026-12-01', retire_date: '2026-12-31' })[1], []);
+});
+
+test('中身を消しただけの空の行は、一覧にも件数にも入れない。空の行より下にいる人も、ログインやパスワードの変更ができる', () => {
+  const shop = createShop({ now: '2026-12-05 12:00' });
+  addHanako(shop);
+  shop.work('2026-11', HANAKO, { 4: ['10:00', '19:00'] });
+  shop.work('2026-12', HANAKO, { 5: ['10:00', ''] });
+  shop.application(HANAKO, '2026-11-04', 'overtime', 'rejected');
+  shop.paidLeave(HANAKO, '2026-12-24');
+  shop.approveMonth(HANAKO, '2026-10');
+  const offDays = [{ date: '2027-02-03', status: 'pending' }];
+  assert.equal(shop.staff('shift-requests/submit', { staffId: HANAKO, targetYearMonth: '2027-02', offDays }).success, true);
+  const lists = () => ['dashboard/summary', 'staff', 'admins', 'applications/list', 'paid-leave/all', 'paid-leave/overview', 'shift-requests/list', 'submissions/list']
+    .map(path => shop.admin(path));
+  const before = lists();
+  assert.ok(before.every(r => r.success));
+  for (const sheet of ['スタッフマスター', '管理者', '勤怠申請', '有給休暇', '希望休申請', '月次提出', '有給付与履歴', '勤怠_202611', '勤怠_202612']) {
+    const [head, ...rows] = shop.gas.values(sheet);
+    shop.gas.setSheet(sheet, [head, head.map(() => ''), head.map((_, i) => (i === 1 ? ' ' : '')), ...rows]);
+  }
+  assert.deepEqual(lists(), before);
+
+  const hashes = () => shop.gas.rows('スタッフマスター').map(r => r['パスワードハッシュ']);
+  const old = hashes();
+  const change = oldPassword => shop.staff('password/change', { email: ' Hanako@Example.com', oldPassword, newPassword: 'password-2' });
+  assert.equal(shop.admin('staff/update', { staffId: HANAKO, password: 'password-1' }).success, true);
+  assert.equal(change('password-1').success, true);
+  assert.deepEqual(hashes().slice(0, 3), old.slice(0, 3)); // ほかの行には書かない
+  assert.notEqual(hashes()[3], old[3]);
+  assert.equal(shop.staff('auth', { email: 'hanako@example.com', password: 'password-2' }).success, true);
 });
 
 test('月次提出: 提出すると管理者へメールで知らせる。断ったときは知らせない。いない人・月のない提出は断る', () => {

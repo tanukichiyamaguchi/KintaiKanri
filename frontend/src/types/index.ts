@@ -151,7 +151,8 @@ export interface ShiftDiff {
 // ============================================================
 
 export type ApplicationType = ShiftDiffKind;
-export type ApplicationStatus = 'pending' | 'approved' | 'rejected';
+// cancelled は、管理者がスプレッドシートに「取消」と書いた行（アプリからは書かない）
+export type ApplicationStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
 
 export interface Application {
   id: string;
@@ -174,7 +175,7 @@ export interface Application {
 // 仕様: スタッフは「希望休」のみを日単位で申請。管理者が日単位で承認/却下可能。
 // ============================================================
 
-export type ShiftRequestDayStatus = 'pending' | 'approved' | 'rejected';
+export type ShiftRequestDayStatus = 'pending' | 'approved' | 'rejected' | 'cancelled'; // cancelled は、管理者がシートに「取消」と書いた行
 
 export interface ShiftRequestOffDay {
   date: string;             // YYYY-MM-DD
@@ -260,7 +261,7 @@ export interface DashboardSummary {
 // Paid leave (unchanged)
 // ============================================================
 
-export type PaidLeaveStatus = 'pending' | 'approved' | 'rejected';
+export type PaidLeaveStatus = 'pending' | 'approved' | 'rejected' | 'cancelled'; // cancelled は、管理者がシートに「取消」と書いた行
 
 export interface PaidLeaveRequest {
   id: string;

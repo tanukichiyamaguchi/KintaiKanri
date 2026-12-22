@@ -179,6 +179,37 @@ test('希望休: 備考と却下の理由は、入力した文字のまま残る
   ]);
 });
 
+test('希望休: 備考を書いておける日がなくなるときは、黙って消さずに断る（希望休を全部有給に切り替えたときなど）', () => {
+  const shop = createShop({ now: '2026-12-05 12:00' });
+  const remarks = '10日は午前だけなら出られます';
+  const refused = (days, more) => {
+    const before = [requested(shop), leaves(shop)];
+    assert.match(request(shop, days, more).error, /^希望休の日がないと、備考は残りません。希望休の日を選ぶか、備考を消してから送信してください/);
+    assert.deepEqual([requested(shop), leaves(shop)], before);
+  };
+  const paidLeaveDates = ['2027-02-10'];
+  refused([], { remarks, paidLeaveDates });
+  assert.equal(request(shop, ['10'], { remarks }).success, true);
+  refused([], { remarks, paidLeaveDates }); // 前に送った備考が、入力欄に残ったまま
+  refused(['10'], { remarks, paidLeaveDates }); // 同じ日は有給を優先するので、希望休の日はなくなる
+  refused([], { remarks });
+  assert.equal(request(shop, ['11'], { remarks, paidLeaveDates }).success, true);
+  assert.deepEqual([requested(shop), leaves(shop)], [[['11', '審査待ち', remarks]], [['02-10', '審査待ち']]]);
+
+  // 却下された日の行に残っている備考と同じなら送れる。書き換えた備考は残らないので断る
+  assert.equal(review(shop, '11', 'rejected').success, true);
+  assert.equal(request(shop, [], { remarks, paidLeaveDates: [] }).success, true);
+  refused([], { remarks: remarks + '。', paidLeaveDates });
+  assert.equal(request(shop, [], { remarks: ' ', paidLeaveDates }).success, true);
+  assert.deepEqual([requested(shop), leaves(shop)], [[['11', '却下', remarks]], [['02-10', '審査待ち']]]);
+
+  // 承認済みの日があれば、その行に残る
+  assert.equal(request(shop, ['12'], { paidLeaveDates }).success, true);
+  assert.equal(review(shop, '12', 'approved').success, true);
+  assert.equal(request(shop, ['12'], { remarks: '12日は家の用事', paidLeaveDates }).success, true);
+  assert.deepEqual(requested(shop), [['11', '却下', remarks], ['12', '承認', '12日は家の用事']]);
+});
+
 test('希望休: 却下された日が残っていても、最後に出した備考を出す（備考を消したら、空のまま）', () => {
   const shop = createShop({ now: '2026-12-05 12:00' });
   const remarks = () => shop.staff('shift-requests/list', undefined, { staffId: ICHIRO }).data.map(r => r.remarks).join();
@@ -189,6 +220,21 @@ test('希望休: 却下された日が残っていても、最後に出した備
   assert.equal(remarks(), '歯医者（午後）');
   assert.equal(request(shop, ['17'], { remarks: '' }).success, true);
   assert.equal(remarks(), '');
+});
+
+test('希望休: 管理者がシートに「取消」と書いた日は、却下と同じに扱う（記録は残し、もう一度出したら承認待ちに戻す）', () => {
+  const shop = createShop({ now: '2026-12-05 12:00' });
+  const remarks = () => shop.staff('shift-requests/list', undefined, { staffId: ICHIRO }).data[0].remarks;
+  assert.equal(request(shop, ['01', '02'], { remarks: '家の用事' }).success, true);
+  shop.setCell('希望休申請', 1, 'ステータス', '取消');
+  assert.equal(shop.admin('dashboard/summary').data.counts.pendingShiftRequests, 1); // 2 日の分
+  assert.equal(request(shop, ['02'], { remarks: '歯医者' }).success, true);
+  assert.deepEqual([requested(shop), remarks()], [[['01', '取消', '家の用事'], ['02', '審査待ち', '歯医者']], '歯医者']);
+  assert.equal(shop.admin('paid-leave/register', { staffId: ICHIRO, leaveDate: '2027-02-01' }).data.removedOffDays, 0);
+  assert.equal(requested(shop)[0][1], '取消');
+
+  assert.equal(request(shop, ['01', '02'], { remarks: '歯医者' }).success, true);
+  assert.deepEqual(requested(shop), [['01', '審査待ち', '歯医者'], ['02', '審査待ち', '歯医者']]);
 });
 
 test('希望休: 却下された日を出し直すと、前の審査の記録（理由・日時・審査した人）は消える。ほかの行の記録は変わらない', () => {

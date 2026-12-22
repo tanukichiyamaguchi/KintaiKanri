@@ -6,9 +6,9 @@ export function ApplicationStatusBadge({ status }: { status: ApplicationStatus }
     pending: { text: '承認待ち', class: 'pill-warning' },
     approved: { text: '承認済み', class: 'pill-success' },
     rejected: { text: '却下', class: 'pill-danger' },
+    cancelled: { text: '取消', class: 'pill-neutral' },
   };
-  const m = map[status];
-  return <span className={`pill ${m.class}`}>{m.text}</span>;
+  return <StatusPill {...(map[status] ?? { text: status, class: 'pill-neutral' })} />;
 }
 
 export function SubmissionStatusBadge({ status }: { status: SubmissionStatus }) {
@@ -18,8 +18,11 @@ export function SubmissionStatusBadge({ status }: { status: SubmissionStatus }) 
     approved: { text: '確定', class: 'pill-success' },
     rejected: { text: '差戻し', class: 'pill-danger' },
   };
-  const m = map[status];
-  return <span className={`pill ${m.class}`}>{m.text}</span>;
+  return <StatusPill {...(map[status] ?? { text: status, class: 'pill-neutral' })} />;
+}
+
+function StatusPill({ text, class: color }: { text: string; class: string }) {
+  return <span className={`pill ${color}`}>{text}</span>;
 }
 
 export function ShiftDiffKindBadge({ kind }: { kind: ShiftDiffKind }) {

@@ -2,7 +2,6 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
-  CheckCircle,
   Send,
   Lock,
   Info,
@@ -10,7 +9,7 @@ import {
 import { useAuth } from '../../contexts/AuthContext';
 import { shiftRequestApi, paidLeaveApi } from '../../api';
 import type { ShiftRequest, ShiftRequestOffDay } from '../../types';
-import { FetchError, Header, Loading, Spinner } from '../../components/common';
+import { FetchError, Header, Loading, Notice, Spinner } from '../../components/common';
 import { confirmDiscard, useLeaveGuard } from '../../hooks/useLeaveGuard';
 import {
   shiftRequestDeadline,
@@ -180,11 +179,6 @@ export function ShiftRequestPage() {
       setMessage({ type: 'error', text: `提出期限を過ぎています（期限: ${deadline}）` });
       return;
     }
-    // 備考は希望休の日と一緒に保存されるので、希望休の日がなければ残らない
-    if (remarks.trim() && remarks !== existing?.remarks && selectedDates.size === 0 && lockedDayMap.size === 0) {
-      setMessage({ type: 'error', text: '備考は、希望休の日があるときだけ残ります。希望休の日を選ぶか、管理者に直接伝えてください' });
-      return;
-    }
     setIsSubmitting(true);
     setMessage(null);
     try {
@@ -301,17 +295,6 @@ export function ShiftRequestPage() {
             )}
           </div>
         </section>
-
-        {/* メッセージ */}
-        {message && (
-          <div
-            className={`callout mt-4 ${message.type === 'success' ? 'callout-success' : 'callout-danger'}`}
-            role={message.type === 'error' ? 'alert' : 'status'}
-          >
-            {message.type === 'success' ? <CheckCircle aria-hidden="true" /> : <AlertCircle aria-hidden="true" />}
-            <p className="font-medium break-words">{message.text}</p>
-          </div>
-        )}
 
         {/* 入力ガイド */}
         <div className="callout callout-tint mt-4">
@@ -474,7 +457,7 @@ export function ShiftRequestPage() {
             <textarea
               id="shift-request-remarks"
               value={remarks}
-              onChange={e => setRemarks(e.target.value)}
+              onChange={e => { setMessage(null); setRemarks(e.target.value); }}
               rows={3}
               className="block w-full min-h-24 resize-y bg-transparent px-4 py-3 t-body outline-none placeholder:text-label-3 disabled:text-label-3"
               placeholder="連絡事項があれば入力してください"
@@ -483,15 +466,9 @@ export function ShiftRequestPage() {
           </div>
         </section>
 
-        {/* 送信ボタン */}
+        {/* 送信ボタンと、その結果（下に固定して、画面のどこを見ていても結果が見えるようにする） */}
         <div className="sticky bottom-[calc(var(--tabbar-height)+var(--safe-bottom))] lg:bottom-0 z-20 -mx-4 mt-6 px-4 py-3 material-bar hairline-top">
-          {/* 上のお知らせは画面の外にあって見えないことがあるので、失敗はここにも出す（読み上げは上のお知らせだけ） */}
-          {message?.type === 'error' && (
-            <div className="callout callout-danger mb-3">
-              <AlertCircle aria-hidden="true" />
-              <p className="font-medium break-words">{message.text}</p>
-            </div>
-          )}
+          {message && <Notice type={message.type} className="mb-3">{message.text}</Notice>}
           <button
             type="button"
             onClick={handleSubmit}

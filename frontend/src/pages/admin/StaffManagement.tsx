@@ -54,6 +54,7 @@ export function StaffManagement() {
     if (!confirm(`管理者「${admin.name}」を削除してもよろしいですか？`)) return;
     const res = await save(() => adminApi.delete(admin.adminId));
     if (res.success) onDone('管理者を削除しました');
+    else reload(); // 削除はできていて、返事だけが届かなかったのかもしれないため、取り直す
   };
 
   // 在籍中の人を先に出す

@@ -87,14 +87,16 @@ export function AdminShiftRequestsPage() {
   // この画面で承認・却下を押した日。終わった後も同じ行に残す（ReviewRow）
   const [reviewed, setReviewed] = useState<ReadonlySet<string>>(new Set());
 
-  // スタッフ × 月 で希望休と有給をまとめる（有給だけの月もまとまりを作る）
+  // スタッフ × 月 で希望休と有給をまとめる（有給だけの月もまとまりを作る）。シートで「取消」にした日は出さない
   const groups = useMemo(() => {
     const map = new Map<string, RequestGroup>();
     (requestsFetch.data ?? []).filter(r => !staffFilter || r.staffId === staffFilter).forEach(r => {
       const key = `${r.staffId}|${r.targetYearMonth}`;
-      map.set(key, { key, staffId: r.staffId, staffName: r.staffName, targetYearMonth: r.targetYearMonth, shiftRequest: r, paid: [] });
+      const offDays = r.offDays.filter(d => d.status !== 'cancelled');
+      if (r.offDays.length && !offDays.length) return;
+      map.set(key, { key, staffId: r.staffId, staffName: r.staffName, targetYearMonth: r.targetYearMonth, shiftRequest: { ...r, offDays }, paid: [] });
     });
-    (paidFetch.data ?? []).filter(p => !staffFilter || p.staffId === staffFilter).forEach(p => {
+    (paidFetch.data ?? []).filter(p => p.status !== 'cancelled' && (!staffFilter || p.staffId === staffFilter)).forEach(p => {
       const ym = String(p.leaveDate || '').slice(0, 7);
       if (!/^\d{4}-\d{2}$/.test(ym)) return;
       const key = `${p.staffId}|${ym}`;

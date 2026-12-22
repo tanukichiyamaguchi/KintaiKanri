@@ -129,7 +129,6 @@ export function PaidLeaveManagement() {
         setRegDate('');
         setRegRemarks('');
         refreshDashboard(true);
-        reload();
       } else {
         setRegisterError(res.error || '登録に失敗しました');
         setConfirmDraft(null);
@@ -139,6 +138,7 @@ export function PaidLeaveManagement() {
       setConfirmDraft(null);
     } finally {
       setIsRegistering(false);
+      reload(); // 失敗したときも取り直す（登録はできていて、返事だけが届かなかったのかもしれないため）
     }
   };
 
@@ -181,6 +181,8 @@ export function PaidLeaveManagement() {
         return <span className="pill pill-success flex-shrink-0">承認済</span>;
       case 'rejected':
         return <span className="pill pill-danger flex-shrink-0">却下</span>;
+      case 'cancelled':
+        return <span className="pill pill-neutral flex-shrink-0">取消</span>;
     }
   };
 
@@ -570,9 +572,12 @@ export function PaidLeaveManagement() {
         {cancelTarget && (
           <div className="space-y-4">
             <p className="t-body">
-              {cancelTarget.name}さんの{formatYmdWithWeekday(cancelTarget.leaveDate)}の有給を取り消し、使った 1 日を戻します。
+              {cancelTarget.name}さんの{formatYmdWithWeekday(cancelTarget.leaveDate)}の有給を取り消します。
             </p>
-            <p className="t-footnote text-label-2">登録時に取り消した希望休は元に戻りません。必要な場合は希望シフトの画面などで対応してください。</p>
+            <p className="t-footnote text-label-2">
+              いまの残日数から引いてある有給なら、1 日戻ります（入社日より前の有給や、時効になった付与分から使った有給では、残日数は変わりません）。
+              登録時に取り消した希望休は元に戻りません。必要な場合は希望シフトの画面などで対応してください。
+            </p>
             {cancelError && <Notice type="error">{cancelError}</Notice>}
             <div className="grid grid-cols-2 gap-3">
               <button type="button" className="btn btn-gray" onClick={() => setCancelTarget(null)} disabled={isCancelling}>

@@ -76,6 +76,15 @@ test('シフト表の「有給」: 登録・取り消し・もう一度登録。
   assert.deepEqual(shop.admin('paid-leave/overview').data[0].shiftPaidLeaveUnregistered, ['2026-12-24']);
 });
 
+test('シフト表の「有給」: 管理者が有給休暇シートに「取消」と書いた日も、登録し直さずに知らせる', () => {
+  const shop = leaveShop('2026-12-10 12:00');
+  shop.shift('2026-12', { [NAME]: { 24: '有給' } });
+  assert.equal(shop.admin('paid-leave/overview').data[0].balance, 9);
+  shop.setCell('有給休暇', 1, 'ステータス', '取消');
+  assert.deepEqual(shop.admin('paid-leave/overview').data[0].shiftPaidLeaveUnregistered, ['2026-12-24']);
+  assert.deepEqual([balance(shop), shop.admin('paid-leave/all').data.map(r => r.status)], [9, ['cancelled']]);
+});
+
 test('シフト表の「有給」: 在籍していない日・働いた日は登録せず、消えた「有給」は画面で知らせる', () => {
   const shop = leaveShop('2026-12-10 12:00');
   shop.setStaff(ICHIRO, { retire_date: '2026-12-25' });

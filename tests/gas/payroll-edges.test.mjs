@@ -75,6 +75,29 @@ test('休憩: 手動で直していないのにシートの分数が自動と違
     ['休憩が法律の時間（6 時間を超えたら 45 分、8 時間を超えたら 60 分）より短い日があります: 11/4（59分）']);
 });
 
+test('休憩だけが予定より短い日: 休憩相違が承認されていれば、その分は「残業の申請が承認されていません」と知らせない', () => {
+  // 予定は 10:00-19:00（休憩 60 分）
+  const unapproved = (work, status, actualBreak, more = []) => about(issuesOf({
+    work: { 4: work }, applications: [...(status ? [['break_deviation', status, { plannedBreak: 60, actualBreak }]] : []), ...more],
+  }), '残業・シフト外勤務').map(m => m.split(': ')[1]).join();
+  const short = ['10:00', '19:00', 30, '', true]; // 実働 510 分
+  assert.equal(unapproved(short, 'approved', 30), '');
+  assert.equal(unapproved(short, 'approved', 0), '');
+  assert.deepEqual([unapproved(short), unapproved(short, 'rejected', 30)], ['11/4（30分）', '11/4（30分）']);
+  assert.deepEqual([unapproved(short, 'approved', 45), unapproved(short, 'approved', 90), unapproved(short, 'approved')],
+    ['11/4（15分）', '11/4（30分）', '11/4（30分）']); // 承認した休憩より短い・承認した休憩が予定より長い・分数が書いていない
+  const long = ['10:00', '20:00', 30, '', true]; // 残業 60 分と、休憩の 30 分
+  assert.equal(unapproved(long, 'approved', 30), '11/4（60分）');
+  assert.equal(unapproved(long, 'approved', 30, [['overtime', 'approved', { overtimeMinutes: 90 }]]), '');
+  // 自動の休憩が 60 分から 45 分に変わって、予定（18:50 まで）より 5 分長く働いた計算になる日も同じ。長くいた分だけを知らせる
+  const auto = end => about(issuesOf({ shift: { 4: '10:00-18:50' }, work: { 4: ['10:00', end] } }), '残業・シフト外勤務').join();
+  assert.equal(auto('18:40'), '');
+  assert.match(auto('19:10'), /: 11\/4（20分）$/);
+  // 知らせなくても、手当は計算に入っている（1,500 円 × 1.25 × 30 分）
+  const { slip } = november({ work: { 4: short }, applications: [['break_deviation', 'approved', { actualBreak: 30 }]] }).payroll('2026-11');
+  assert.deepEqual([slip.overtimeMinutes, slip.overtimePay], [30, 938]);
+});
+
 test('時刻がなく実労働分だけの行には、休憩についての注意を出さない', () => {
   const shop = november({ tax: null });
   shop.gas.evaluate(`(function () {

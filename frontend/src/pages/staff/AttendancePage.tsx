@@ -75,6 +75,7 @@ const SMALL_BTN_HIT = "relative after:absolute after:inset-x-0 after:-inset-y-1.
 interface AttendanceLoadData {
   existing: AttendanceRecord[];
   shiftList: Shift[];
+  outsideDates?: string[]; // 在籍していない日（前の版の画面が保存した内容には無い）
   apps: Application[];
   sub: MonthlySubmission | null;
 }
@@ -94,6 +95,7 @@ async function fetchMonth(staffId: string, ym: string): Promise<ApiResponse<Atte
   const data: AttendanceLoadData = {
     existing: attendance.data ?? [],
     shiftList: shifts.data?.shifts ?? [],
+    outsideDates: shifts.data?.outsideDates ?? [],
     apps: apps.data ?? [],
     sub: sub.data ?? null,
   };
@@ -143,7 +145,7 @@ function isSameRow(a: BulkAttendanceRow, b: BulkAttendanceRow): boolean {
  * 承認済み > 承認待ち > 却下 の順に選び、同じ状態なら新しいほうを使う。
  */
 function currentApplication(apps: Application[], kind: ApplicationType): Application | undefined {
-  const priority = { approved: 0, pending: 1, rejected: 2 };
+  const priority = { approved: 0, pending: 1, rejected: 2, cancelled: 3 };
   return apps
     .filter(a => a.type === kind)
     .sort((a, b) => priority[a.status] - priority[b.status] || (a.submittedAt < b.submittedAt ? 1 : -1))[0];
@@ -226,7 +228,7 @@ export function AttendancePage() {
   // 日ごとの内容（保存済み・編集中・シフト・差異・申請）
   const days = useMemo(() => {
     if (!data) return [];
-    const { existing, shiftList, apps } = data;
+    const { existing, shiftList, outsideDates = [], apps } = data;
     return daysInTargetMonth(ym).map(date => {
       const saved = toRow(date, existing.find(r => r.date === date));
       const row = edits[date] ?? saved;
@@ -240,7 +242,8 @@ export function AttendancePage() {
         isChanged: !isSameRow(row, saved),
         // これから来る日と、有給の申請が承認待ちの日は、まだ欠勤とはいえない
         diff: diff.kinds.includes('absence') && (date >= today || shift?.paidLeavePending) ? { ...diff, kinds: [], hasIssue: false } : diff,
-        apps: apps.filter(a => a.date === date),
+        apps: apps.filter(a => a.date === date && a.status !== 'cancelled'),
+        isOutside: outsideDates.includes(date),
         isMissingTime: !row.clockIn !== !row.clockOut && date < today,
         isUnfinished: date >= today && isWorkDay(shift) && !hasBothTimes(row),
       };
@@ -269,6 +272,10 @@ export function AttendancePage() {
     const reasons: string[] = [];
     days.forEach(d => {
       const day = `${month}/${formatDayLabel(d.date)}`;
+      if (d.isOutside) {
+        if (d.row.clockIn || d.row.clockOut) reasons.push(`${day}: 在籍していない日に出勤の記録があります（入社日・退職日が合っているか、管理者に確認してください）`);
+        return;
+      }
       const kinds = new Set<ApplicationType>(d.diff.kinds);
       d.apps.filter(a => a.status === 'pending').forEach(a => kinds.add(a.type));
       if (d.isMissingTime) reasons.push(`${day}: ${d.row.clockIn ? '退勤' : '出勤'}の時刻を入れてください`);
@@ -343,7 +350,7 @@ export function AttendancePage() {
     const saveError = await saveChanges();
     if (saveError) throw new Error(`保存できなかったため、申請していません。${saveError}`);
     const res = await applicationApi.create({ staffId, date: appModal.date, ...params });
-    if (res.success || hadChanges) reload();
+    reload(); // 失敗したときも取り直す（申請はできていて、返事だけが届かなかったのかもしれないため）
     if (!res.success) throw new Error(res.error || '申請に失敗しました');
     setMessage({ type: 'success', text: `申請を送信しました${hadChanges ? '（入力した内容も保存しました）' : ''}` });
   };
@@ -562,7 +569,7 @@ export function AttendancePage() {
                 <span className="pl-3">備考</span>
               </div>
               <div className="list-group">
-                {days.map(({ date, row, shift, diff, apps, isChanged, isMissingTime }) => {
+                {days.map(({ date, row, shift, diff, apps, isChanged, isMissingTime, isOutside }) => {
                   const workMinutes = workMinutesOf(row);
                   const overtimeMinutes = Math.max(0, workMinutes - DAILY_STANDARD_MINUTES);
                   const changedApp = changedAfterApproval(apps, row);
@@ -609,7 +616,7 @@ export function AttendancePage() {
                               {shiftText(shift)}
                             </span>
                           ) : (
-                            <span className="t-caption text-label-3">シフト未登録</span>
+                            <span className="t-caption text-label-3">{isOutside ? '在籍していない日' : 'シフト未登録'}</span>
                           )}
                         </span>
                         {canFillShift && (

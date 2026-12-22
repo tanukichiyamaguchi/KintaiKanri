@@ -28,6 +28,7 @@ export function detectShiftDiff(
   const result: ShiftDiff = { date, kinds, details, hasIssue: false };
 
   const plannedStart = toMinutes(shift?.startTime);
+  let plannedWork = Infinity; // 予定のない日は、すべてシフト外勤務
   const readable = shift?.isOff || (plannedStart !== null && toMinutes(shift?.endTime) !== null);
   if (!shift || shift.isTentative || shift.isPaidLeave || !readable || !clockIn !== !clockOut) return result;
 
@@ -38,6 +39,7 @@ export function detectShiftDiff(
     details.plannedStart = shift.startTime;
     details.plannedEnd = shift.endTime;
     details.plannedBreak = getLegalBreakMinutes(plannedElapsed);
+    plannedWork = plannedElapsed - details.plannedBreak;
     if (!clockIn) {
       kinds.push('absence');
     } else {
@@ -60,10 +62,12 @@ export function detectShiftDiff(
     }
   }
 
-  // 手で入れた休憩が、法律の時間（実働 6 時間超で 45 分、8 時間超で 60 分）より短い
+  // 手で入れた休憩が、法律の時間（実働 6 時間超で 45 分、8 時間超で 60 分）より短いか、
+  // 休憩を短くしたために予定より長く働いた（残業か時刻変更の申請があれば、そちらに含まれる）
   if (clockIn && breakIsManual) {
     const work = computeWorkMinutes(clockIn, clockOut, breakMinutes);
-    if (breakMinutes < (work > 8 * 60 ? 60 : work > 6 * 60 ? 45 : 0)) kinds.push('break_deviation');
+    const isLonger = work > plannedWork && !kinds.includes('overtime') && !kinds.includes('shift_change');
+    if (isLonger || breakMinutes < (work > 8 * 60 ? 60 : work > 6 * 60 ? 45 : 0)) kinds.push('break_deviation');
   }
 
   result.hasIssue = kinds.length > 0;

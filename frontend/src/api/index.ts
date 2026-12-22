@@ -1404,7 +1404,7 @@ export const shiftApi = {
     staffId: string,
     year: number,
     month: number
-  ): Promise<ApiResponse<{ exists: boolean; shifts: Shift[] }>> =>
+  ): Promise<ApiResponse<{ exists: boolean; shifts: Shift[]; outsideDates?: string[] }>> =>
     apiRequest('shifts/staff-month', undefined, {
       staffId,
       year: String(year),

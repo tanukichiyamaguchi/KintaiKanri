@@ -330,6 +330,25 @@ test('入り直した人の、前に勤めていたときの有給を取り消�
   assert.equal(update(short, '2026-09-10', 'rejected').data.balance, 0);
 });
 
+test('入社日を後ろに直した人の、その前の日の有給: 数え直しの前に登録した分は、取り消しても戻さず、後に登録した分は戻す', () => {
+  const shop = tenDaysShop();
+  const cancel = date => update(shop, date, 'rejected').data.balance;
+  const hire = (hireDate, balance) => confirmLeave(shop, { hireDate }, balance);
+  assert.equal(register(shop, '2026-12-15').data.balance, 9);
+  // 登録した日のうちに、入社日を後ろに直した。12/15 は、数え直した残日数に入っていない
+  hire('2026-12-20', 0);
+  assert.equal(cancel('2026-12-15'), 0);
+
+  shop.now('2026-12-11 12:00');
+  hire('2026-01-14', 10);
+  assert.equal(update(shop, '2026-12-15', 'approved').data.balance, 9); // 数え直しと同じ日の承認
+  shop.now('2026-12-12 12:00');
+  assert.equal(register(shop, '2026-12-16').data.balance, 8);
+  // スプレッドシートで入社日だけを直すと、数え直しは行われない。12/16 は、残日数から引いてある
+  shop.setStaff(ICHIRO, { hire_date: '2026-12-20' });
+  assert.equal(cancel('2026-12-16'), 9);
+});
+
 // ---- 給与を確定した月・画面を開いた後に変わった申請 ----
 
 test('給与を確定した月の有給: 承認待ちは却下だけできる。承認・取り消し・スタッフの申請は断る', () => {
