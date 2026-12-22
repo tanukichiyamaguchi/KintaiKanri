@@ -242,7 +242,7 @@ export function ReopenModal({ item, yearMonth, saving, onClose, onDone }: Payrol
       title={`${slip.name}さんの確定を取り消す`}
       submitLabel="取り消す"
       danger
-      request={() => payrollApi.reopen(year, month, slip.staffId)}
+      request={() => payrollApi.reopen(year, month, slip.staffId, slip.netPay)}
       saving={saving}
       onClose={onClose}
       onDone={() => onDone(`${slip.name}さんの${formatYearMonth(yearMonth)}分の確定を取り消しました`)}

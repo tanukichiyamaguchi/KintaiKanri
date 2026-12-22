@@ -7,6 +7,7 @@ import { useFetch } from '../../hooks/useFetch';
 import { useSave } from '../../hooks/useSave';
 import { FetchError, Field, Header, Loading, MonthStepper, Notice, Payslips } from '../../components/common';
 import { FinalizeModal, IncentiveModal, ReopenModal, TaxModal } from './PayrollModals';
+import { ResultToast, type ResultMessage } from './ResultToast';
 import { formatCurrency } from '../../utils/calculations';
 import { currentYearMonth, dayColor, formatDayLabel, yearMonthParam } from '../../utils/yearMonth';
 
@@ -40,7 +41,7 @@ export function SalaryManagement() {
   const staffList = useFetch(staffApi.getList);
 
   const [openId, setOpenId] = useState('');
-  const [done, setDone] = useState('');
+  const [message, setMessage] = useState<ResultMessage | null>(null);
   // 開いている窓。月が変わったら閉じる（開いたときと別の月に保存しないように）
   const [opened, setOpened] = useState<{ ym: string; dialog: Dialog } | null>(null);
   const dialog = opened?.ym === ym ? opened.dialog : null;
@@ -56,7 +57,7 @@ export function SalaryManagement() {
   const ready = data ? data.items.filter(canFinalize) : [];
 
   const selectMonth = (next: string) => {
-    setDone('');
+    setMessage(null);
     setOpenId('');
     setOpened(null);
     setSearchParams({ ym: next }, { replace: true });
@@ -75,7 +76,7 @@ export function SalaryManagement() {
     },
     onDone: (text: string) => {
       setOpened(null);
-      setDone(text);
+      setMessage({ type: 'success', text });
       reload();
     },
   };
@@ -106,8 +107,7 @@ export function SalaryManagement() {
         </section>
 
         <div className="mt-4 space-y-3 empty:hidden">
-          {done && <Notice type="success">{done}</Notice>}
-          {error && <FetchError error={error} onRetry={reload} />}
+          {error && !data && <FetchError error={error} onRetry={reload} />}
           {data?.issues.map(issue => (
             <Notice key={issue.message} type={issue.level}>{issue.message}</Notice>
           ))}
@@ -171,6 +171,8 @@ export function SalaryManagement() {
           </>
         )}
       </main>
+
+      <ResultToast message={message} setMessage={setMessage} reloadError={data && error} onReload={reload} />
 
       {dialog?.kind === 'incentive' && <IncentiveModal key={dialog.item.slip.staffId} item={dialog.item} {...dialogProps} />}
       {dialog?.kind === 'tax' && <TaxModal key={dialog.item.slip.staffId} item={dialog.item} payDate={payDate} {...dialogProps} />}

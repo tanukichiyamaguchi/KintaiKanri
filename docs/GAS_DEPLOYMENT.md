@@ -7,7 +7,7 @@ Apps Script へ反映＋全ウェブアプリのデプロイを更新します�
 設定後は **「Apps Script エディタに Code.gs を貼り付けて保存して再デプロイ」**
 という手作業が完全に不要になります。
 
-> 必要な GitHub Secret は **`CLASPRC_JSON` の 1 個だけ** です。
+> 登録するのは、GitHub Secret の **`CLASPRC_JSON`** と、GitHub Variable の **`VITE_API_BASE_URL`** の 2 つだけです。
 > デプロイ ID の特定は不要（CI が既存の versioned デプロイを全件自動更新します）。
 
 ---
@@ -42,6 +42,16 @@ GitHub の本リポジトリ → **Settings → Secrets and variables → Action
 （コード・Slack 等も NG）。`.gitignore` で `.clasprc.json` の誤コミットは防止済み。
 失効させたい場合は <https://myaccount.google.com/permissions> から «clasp» を取り消し。
 
+### 画面の接続先（ウェブアプリの URL）を GitHub Variable に登録
+
+GitHub の本リポジトリ → **Settings → Secrets and variables → Actions → Variables → New repository variable**
+
+| Name | Value |
+| --- | --- |
+| `VITE_API_BASE_URL` | ウェブアプリの URL（Apps Script の「デプロイ → デプロイを管理」にある、`/exec` で終わる URL） |
+
+登録していないと、`Deploy to GitHub Pages` が途中で止まります。
+
 ### 前提: Apps Script API を ON にしておく（1 回）
 
 スプレッドシート所有者でログインした状態で
@@ -74,6 +84,10 @@ GitHub の本リポジトリ → **Settings → Secrets and variables → Action
 
 画面とサーバーは別々に反映されます。**サーバーのほうだけが赤のときは、画面だけが新しくなり、給与計算などが動きません。**
 原因を直してから、Actions の `Deploy GAS (Apps Script)` →「Run workflow」で、もう一度実行してください。
+
+反映の前から開いていた画面（パソコンのタブも）は、必ず読み込み直します。読み込み直すまでは「0 件」「登録されていません」と
+出ることがありますが、データは消えていません。サーバーの反映が終わるまでの数分は、新しい画面にも
+「氏名・メール・パスワードは必須です」「未対応のアクションです」と出ることがあります。
 
 画面が使うウェブアプリの版は、Apps Script の「デプロイ → デプロイを管理」で確かめます。
 説明が `auto-deploy: <マージしたコミット>` になっていれば最新です。

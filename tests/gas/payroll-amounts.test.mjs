@@ -327,7 +327,7 @@ test('欠勤と遅刻の控除は、合わせても基本給まで。所定が 7
   assert.equal(short.payroll('2026-11').slip.absenceDeduction, 12000); // 260,000 × 12 ÷ 260 日
 });
 
-test('1 か月すべて有給の人も計算できて、確定できる', () => {
+test('1 か月すべて有給の人も計算できて、確定できる（確定した後に入社日を直しても、一覧から消えない）', () => {
   const off = weekdays('2026-11', null);
   const shop = november({ shift: weekdays('2026-11', '有給'), work: off });
   Object.keys(off).forEach(d => shop.paidLeave(ICHIRO, `2026-11-${d.padStart(2, '0')}`));
@@ -336,4 +336,6 @@ test('1 か月すべて有給の人も計算できて、確定できる', () => 
   assert.deepEqual(messages({ issues }, 'error'), []);
   assert.deepEqual([slip.workDays, slip.paidLeaveDays, slip.incentivePremium, slip.grossPay], [0, 21, 0, 270000]);
   assert.equal(shop.finalize('2026-11').success, true);
+  shop.setStaff(ICHIRO, { hire_date: '2026-12-01' });
+  assert.equal(shop.admin('payroll/month', { year: 2026, month: 11 }).data.items.length, 1);
 });

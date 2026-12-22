@@ -85,7 +85,11 @@ export function AttendanceManagement() {
         {!data ? (
           !error && (
             <div className="card mt-6">
-              <Loading message="読み込み中..." />
+              {staffList.data && !staffId ? (
+                <p className="text-center text-label-2">在籍中のスタッフがいません</p>
+              ) : (
+                <Loading message="読み込み中..." />
+              )}
             </div>
           )
         ) : (

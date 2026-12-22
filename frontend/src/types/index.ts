@@ -274,7 +274,6 @@ export interface PaidLeaveRequest {
 }
 
 export interface PaidLeaveBalance {
-  balance: number;              // 残日数（承認済みの分は差し引き済み）。希望休の画面で選べる日数の判定にだけ使い、画面には出さない
   pending?: number;             // 承認待ちの日数（全期間）
   notice?: PaidLeaveNotice | null;       // 年5日のお知らせ（対象でなければ null）
   history: PaidLeaveRequest[];

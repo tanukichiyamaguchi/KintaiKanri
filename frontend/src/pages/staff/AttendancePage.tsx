@@ -254,6 +254,9 @@ export function AttendancePage() {
   const changeSelection = (next: { ym?: string; staffId?: string }) => {
     if (hasUnsavedChanges && !confirmDiscard()) return;
     setMessage(null);
+    // 書きかけの理由と備考が、ほかの人・ほかの月の記録に残らないようにする
+    setEditReason('');
+    setSubmissionRemarks('');
     setSearchParams({ ym, ...(isAdmin && staffId ? { staffId } : {}), ...next }, { replace: true });
   };
 
@@ -302,16 +305,16 @@ export function AttendancePage() {
     setMessage(null);
     const count = changedDays.length;
     const error = await saveChanges();
-    if (error) {
-      // お知らせの分だけ下へずれて、末尾のお知らせとボタンがタブに隠れることがあるので、見える位置に戻す
-      flushSync(() => setMessage({ type: 'error', text: error }));
-      button.scrollIntoView({ block: 'center' });
-    } else {
-      setMessage({ type: 'success', text: `保存しました（${count}日分）` });
-      setEditReason('');
-      reload();
-    }
-    setIsSaving(false);
+    flushSync(() => {
+      setMessage(error ? { type: 'error', text: error } : { type: 'success', text: `保存しました（${count}日分）` });
+      if (!error) {
+        setEditReason('');
+        reload();
+      }
+      setIsSaving(false);
+    });
+    // お知らせの分だけ下へずれて、末尾のお知らせとボタンがタブに隠れることがあるので、見える位置に戻す
+    button.scrollIntoView({ block: 'center' });
   };
 
   const handleSubmitMonthly = async () => {
@@ -353,6 +356,14 @@ export function AttendancePage() {
   const countApps = (status: Application['status']) => days.reduce((n, d) => n + d.apps.filter(a => a.status === status).length, 0);
   const applicationTotal = days.reduce((n, d) => n + d.apps.length, 0);
   const applicationText = `(${countApps('approved')}承認/${countApps('pending')}待)`;
+
+  // 保存・提出の結果（ページ上部と末尾の両方に出す）
+  const resultCallout = message && (
+    <div className={`callout ${message.type === 'success' ? 'callout-success' : 'callout-danger'}`}>
+      {message.type === 'success' ? <CheckCircle aria-hidden="true" /> : <AlertCircle aria-hidden="true" />}
+      <p className="font-medium break-words">{message.text}</p>
+    </div>
+  );
 
   // 「下書き保存」「申請する」（ページ上部と末尾の両方に置く）
   const actionButtons = (
@@ -489,15 +500,7 @@ export function AttendancePage() {
         {data && !isLocked && <div className="mt-4">{actionButtons}</div>}
 
         {/* 結果のお知らせ（提出の確認の窓が開いている間は、窓の中に出す） */}
-        {message && !showSubmitModal && (
-          <div
-            className={`callout mt-3 ${message.type === 'success' ? 'callout-success' : 'callout-danger'}`}
-            role={message.type === 'error' ? 'alert' : 'status'}
-          >
-            {message.type === 'success' ? <CheckCircle aria-hidden="true" /> : <AlertCircle aria-hidden="true" />}
-            <p className="font-medium break-words">{message.text}</p>
-          </div>
-        )}
+        {message && !showSubmitModal && <div className="mt-3" role={message.type === 'error' ? 'alert' : 'status'}>{resultCallout}</div>}
 
         {/* 提出できない理由 */}
         {!isLocked && blockingReasons.length > 0 && (
@@ -756,30 +759,23 @@ export function AttendancePage() {
               <p className="section-footer">給与の残業時間には、週44時間を超えた分も加わります。</p>
             </section>
 
-            {!isLocked && (
-              <div className="mt-6">
-                {isAdmin && hasUnsavedChanges && (
-                  <label className="mb-4 block">
-                    <span className="label">直した理由（任意・勤怠編集履歴に残ります）</span>
-                    <input
-                      type="text"
-                      value={editReason}
-                      onChange={e => setEditReason(e.target.value)}
-                      className="input"
-                      placeholder="例: 退勤の打刻忘れ。本人に確認"
-                    />
-                  </label>
-                )}
-                {/* 末尾のボタンを押した人にも失敗が見えるように、ここにも出す（読み上げは上のお知らせだけ） */}
-                {message?.type === 'error' && !showSubmitModal && (
-                  <div className="callout callout-danger mb-4">
-                    <AlertCircle aria-hidden="true" />
-                    <p className="font-medium break-words">{message.text}</p>
-                  </div>
-                )}
-                {actionButtons}
-              </div>
-            )}
+            <div className="mt-6 space-y-4 empty:hidden">
+              {!isLocked && isAdmin && hasUnsavedChanges && (
+                <label className="block">
+                  <span className="label">直した理由（任意・勤怠編集履歴に残ります）</span>
+                  <input
+                    type="text"
+                    value={editReason}
+                    onChange={e => setEditReason(e.target.value)}
+                    className="input"
+                    placeholder="例: 退勤の打刻忘れ。本人に確認"
+                  />
+                </label>
+              )}
+              {/* 末尾のボタンを押した人にも結果が見えるように、ここにも出す（読み上げは上のお知らせだけ） */}
+              {!showSubmitModal && resultCallout}
+              {!isLocked && actionButtons}
+            </div>
           </>
         )}
       </main>

@@ -32,14 +32,23 @@ export function StaffManagement() {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  const onDone = (text: string) => {
-    setDialog(null);
-    setToast(text);
+  const reload = () => {
     setSavedCount(n => n + 1);
     staff.reload();
     admins.reload();
   };
-  const dialogProps = { onClose: () => setDialog(null), onDone };
+  const onDone = (text: string) => {
+    setDialog(null);
+    setToast(text);
+    reload();
+  };
+  const dialogProps = {
+    onClose: (hasFailed = false) => {
+      setDialog(null);
+      if (hasFailed) reload();
+    },
+    onDone,
+  };
 
   const deleteAdmin = async (admin: AdminInfo) => {
     if (!confirm(`管理者「${admin.name}」を削除してもよろしいですか？`)) return;
@@ -142,7 +151,7 @@ function StaffRow({ staff, onEdit, onResetPassword }: { staff: StaffInfo; onEdit
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <span className="t-body min-w-0 truncate">{name}</span>
-          <span className={`pill flex-shrink-0 ${status === 'active' ? 'pill-success' : 'pill-neutral'}`}>{STATUS_LABEL[status]}</span>
+          <span className={`pill flex-shrink-0 ${status === 'active' ? 'pill-success' : 'pill-neutral'}`}>{STATUS_LABEL[status] ?? status}</span>
           {/* 操作（見た目は 1 行目の高さに収め、押せる範囲は 44 × 44 のまま） */}
           <div className="-my-2.5 -mr-3 ml-auto flex flex-shrink-0 items-center">
             <IconButton Icon={KeyRound} label={`${name}さんのパスワードをリセット`} onClick={onResetPassword} />
@@ -167,7 +176,8 @@ function StaffRow({ staff, onEdit, onResetPassword }: { staff: StaffInfo; onEdit
 }
 
 interface DialogProps {
-  onClose: () => void;
+  /** hasFailed: 保存に失敗した後に閉じた。通信が切れて返事だけが届かず、保存できていることもあるので、一覧を取り直す */
+  onClose: (hasFailed?: boolean) => void;
   /** 保存できた。text は画面に出すお知らせ */
   onDone: (text: string) => void;
 }
@@ -177,12 +187,13 @@ function StaffModal({ staff, onClose, onDone }: DialogProps & { staff?: StaffInf
   const staffId = staff?.staffId;
   const { data, error, reload } = useFetch(useMemo(() => (staffId ? () => staffApi.getDetails(staffId) : null), [staffId]));
   const saving = useSave();
+  const close = () => onClose(!!saving.error);
   return (
-    <Modal isOpen onClose={onClose} busy={saving.isSaving} title={staff ? 'スタッフ編集' : '新規スタッフ登録'} size="lg">
+    <Modal isOpen onClose={close} busy={saving.isSaving} title={staff ? 'スタッフ編集' : '新規スタッフ登録'} size="lg">
       {staff && !data ? (
         error ? <FetchError error={error} onRetry={reload} /> : <Loading message="読み込み中..." />
       ) : (
-        <StaffForm staff={data} saving={saving} onClose={onClose} onDone={onDone} />
+        <StaffForm staff={data} saving={saving} onClose={close} onDone={onDone} />
       )}
     </Modal>
   );
@@ -277,6 +288,8 @@ function StaffForm({ staff, saving, onClose, onDone }: DialogProps & { staff?: S
     if (fields.paidLeaveBalance !== undefined) fields.paidLeaveBalanceBefore = staff?.paidLeaveBalance ?? undefined;
     if (changesPay) fields.payFromMonth = payFromMonth;
     if (staff && Object.keys(fields).length === 0) return onClose();
+    // 画面を開いたときの値も送る（ほかの画面で変わっていれば、上書きされずエラーになる）
+    if (staff) fields.before = Object.fromEntries(Object.entries(staff).filter(([key]) => key in fields));
 
     const res = await save<unknown>(() => (staff ? staffApi.update(staff.staffId, fields) : staffApi.create({ ...fields, password })));
     if (res.success) return onDone(staff ? 'スタッフ情報を更新しました' : 'スタッフを登録しました');
@@ -415,9 +428,10 @@ function PasswordModal({ staff, onClose, onDone }: DialogProps & { staff: StaffI
     const res = await save(() => staffApi.update(staff.staffId, { password }));
     if (res.success) onDone('パスワードを更新しました');
   };
+  const close = () => onClose(!!error);
 
   return (
-    <Modal isOpen onClose={onClose} busy={isSaving} title="パスワードリセット" size="md">
+    <Modal isOpen onClose={close} busy={isSaving} title="パスワードリセット" size="md">
       <form onSubmit={handleSubmit} noValidate className="space-y-4">
         <div className="tile">
           <p className="t-subhead text-label-2">対象スタッフ: <span className="font-semibold text-label">{staff.name}</span></p>
@@ -425,7 +439,7 @@ function PasswordModal({ staff, onClose, onDone }: DialogProps & { staff: StaffI
         </div>
         <PasswordField label="新しいパスワード" value={password} onChange={setPassword} />
         {error && <Notice type="error">{error}</Notice>}
-        <ModalButtons isSaving={isSaving} onClose={onClose} label="パスワードを更新" />
+        <ModalButtons isSaving={isSaving} onClose={close} label="パスワードを更新" />
       </form>
     </Modal>
   );
@@ -449,9 +463,10 @@ function AdminModal({ admin, onClose, onDone }: DialogProps & { admin?: AdminInf
     );
     if (res.success) onDone(admin ? '管理者情報を更新しました' : '管理者を追加しました');
   };
+  const close = () => onClose(!!error);
 
   return (
-    <Modal isOpen onClose={onClose} busy={isSaving} title={admin ? '管理者編集' : '新規管理者登録'} size="md">
+    <Modal isOpen onClose={close} busy={isSaving} title={admin ? '管理者編集' : '新規管理者登録'} size="md">
       <form onSubmit={handleSubmit} noValidate className="space-y-4">
         <Field label="氏名">
           <input value={name} onChange={e => setName(e.target.value)} className="input" placeholder="管理 太郎" />
@@ -461,7 +476,7 @@ function AdminModal({ admin, onClose, onDone }: DialogProps & { admin?: AdminInf
         </Field>
         <PasswordField label={admin ? 'パスワード（変更する場合のみ）' : '初期パスワード'} value={password} onChange={setPassword} />
         {error && <Notice type="error">{error}</Notice>}
-        <ModalButtons isSaving={isSaving} onClose={onClose} />
+        <ModalButtons isSaving={isSaving} onClose={close} />
       </form>
     </Modal>
   );

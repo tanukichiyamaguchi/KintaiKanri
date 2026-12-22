@@ -49,7 +49,6 @@ cd frontend && npm run build
 |------|------|--------|
 | AttendanceManagement.tsx | 月次データの全件取得 | ページネーションの導入 |
 | api/index.ts | サーバーの応答に数秒かかる | 前回の内容をすぐ表示する（api/cache.ts。給与など機密の高いものは保存しない） |
-| ClockPage.tsx | アナログ時計の毎秒レンダリング | requestAnimationFrame |
 | gas/Code.gs | シート全行読み込み | 範囲指定読み込み |
 
 ## 作業手順

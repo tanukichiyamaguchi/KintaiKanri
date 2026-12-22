@@ -1,7 +1,6 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  AlertCircle,
   Check,
   X,
   Undo2,
@@ -33,6 +32,7 @@ import { refreshDashboard } from '../../api/dashboardStore';
 import { formatLocalDateTime, formatTimeOfDay } from '../../utils/calculations';
 import { REASON_TYPE_LABEL } from '../../utils/shiftDiff';
 import { currentYearMonth, formatDayLabel, formatYearMonth } from '../../utils/yearMonth';
+import { ResultToast, type ResultMessage } from './ResultToast';
 
 // 小さいボタン（高さ 32px）の見た目はそのままに、押せる範囲だけを上下に広げて 44px にする
 const SMALL_BUTTON_HIT = 'relative before:absolute before:inset-x-0 before:-inset-y-1.5';
@@ -85,7 +85,7 @@ export function AdminApprovalsPage() {
   const [appStatusFilter, setAppStatusFilter] = useState<AppStatusFilter>('all');
   const [staffIdFilter, setStaffIdFilter] = useState<string>('');
 
-  const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [message, setMessage] = useState<ResultMessage | null>(null);
 
   // Modals
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
@@ -177,13 +177,6 @@ export function AdminApprovalsPage() {
     }
     setIsProcessing(false);
   };
-
-  // Auto-clear flash message
-  useEffect(() => {
-    if (!message) return;
-    const t = setTimeout(() => setMessage(null), 3500);
-    return () => clearTimeout(t);
-  }, [message]);
 
   // ===== UI =====
   const renderApplicationCard = (app: Application) => (
@@ -395,7 +388,7 @@ export function AdminApprovalsPage() {
       )}
     </div>
   );
-  const listError = (activeTab === 'applications' ? applicationList : submissionList).error;
+  const activeList = activeTab === 'applications' ? applicationList : submissionList;
 
   const modalIsApprove = pendingAction?.kind === 'approve';
   const modalIsApplication = !!pendingAction?.application;
@@ -423,30 +416,6 @@ export function AdminApprovalsPage() {
       <Header title="承認" />
 
       <main className="page-content">
-        {/* Flash message */}
-        {message && (
-          <div
-            className={`callout mt-2 mb-3 ${
-              message.type === 'success' ? 'callout-success' : 'callout-danger'
-            }`}
-            role={message.type === 'error' ? 'alert' : 'status'}
-          >
-            {message.type === 'success' ? (
-              <CheckCircle2 aria-hidden="true" />
-            ) : (
-              <AlertTriangle aria-hidden="true" />
-            )}
-            <p className="font-medium break-words">{message.text}</p>
-          </div>
-        )}
-
-        {listError && (
-          <div className="callout callout-danger mt-2 mb-3" role="alert">
-            <AlertCircle aria-hidden="true" />
-            <p className="font-medium break-words">最新の内容を取得できませんでした。{listError}</p>
-          </div>
-        )}
-
         {/* Tabs */}
         <div className="segmented mt-2" role="tablist" aria-label="承認する内容">
           <button
@@ -665,6 +634,8 @@ export function AdminApprovalsPage() {
           </>
         )}
       </main>
+
+      <ResultToast message={message} setMessage={setMessage} reloadError={activeList.error} onReload={activeList.reload} />
 
       {/* Confirmation / Rejection Modal */}
       <Modal isOpen={!!pendingAction} onClose={closeModal} title={modalTitle} size="md">

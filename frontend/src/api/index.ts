@@ -331,14 +331,17 @@ async function apiRequestRaw<T>(
 
     const session = getSession();
     const payload = session && (session.isAdmin || body) ? { ...body, token: session.token } : body;
+    // 返事が来ないまま画面が止まらないよう、打ち切る（管理者の操作は長くかかることがあるので、サーバーの上限の 6 分を過ぎるまで待つ）
+    const signal = AbortSignal.timeout?.(session?.isAdmin ? 400_000 : 90_000);
     const response = await fetch(url.toString(), payload
       ? {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify(payload),
           redirect: 'follow',
+          signal,
         }
-      : { method: 'GET', headers: { 'Accept': 'application/json' }, redirect: 'follow' });
+      : { method: 'GET', headers: { 'Accept': 'application/json' }, redirect: 'follow', signal });
 
     const data = await response.json();
     if (data.success) return { success: true, data: data.data || data };
@@ -473,6 +476,7 @@ async function handleDemoRequest<T>(
     if (idx !== -1) {
       // サーバーと同じ: 画面を開いた後に有給残日数が変わっていたら上書きしない
       const { paidLeaveBalanceBefore, payFromMonth, ...fields } = (body || {}) as Record<string, unknown>;
+      delete fields.before;
       const before = mockStaffDetails[idx];
       const current = before.paidLeaveBalance;
       if (fields.paidLeaveBalance !== undefined && paidLeaveBalanceBefore !== undefined && Number(paidLeaveBalanceBefore) !== current) {
@@ -539,14 +543,9 @@ async function handleDemoRequest<T>(
   if (action === 'paid-leave/balance') {
     demoSyncShiftPaidLeave();
     const staffId = queryParams?.staffId || '';
-    const staff = mockStaffDetails.find(s => s.staffId === staffId);
     const history = mockPaidLeaveRequests.filter(r => r.staffId === staffId);
-    const balance = staff?.paidLeaveBalance || 0;
     const pending = history.filter(r => r.status === 'pending').length;
-    return {
-      success: true,
-      data: { balance, pending, notice: demoPaidLeaveNotice(staffId), history } as unknown as T,
-    };
+    return { success: true, data: { pending, notice: demoPaidLeaveNotice(staffId), history } as unknown as T };
   }
 
   if (action === 'paid-leave/request') {
@@ -1183,10 +1182,17 @@ export const staffApi = {
 
   // paidLeaveBalanceBefore: 画面を開いたときの有給残日数。サーバーの値と違えば（付与・承認で変わっていれば）
   // 上書きせずにエラーにする。有給残日数を変えないときは paidLeaveBalance を送らないこと。
+  // before: 変えた項目の、画面を開いたときの値。ほかの画面で変わっていれば、保存されずエラーになる
   // payFromMonth: 月給・交通費・標準報酬月額・雇用保険を、何月分の給与から変えるか（'YYYY-MM'）。
   update: (
     staffId: string,
-    data: Partial<Staff> & { password?: string; paidLeaveBalanceBefore?: number; payFromMonth?: string; leaveCheckedFor?: string }
+    data: Partial<Staff> & {
+      password?: string;
+      before?: Partial<Staff>;
+      paidLeaveBalanceBefore?: number;
+      payFromMonth?: string;
+      leaveCheckedFor?: string;
+    }
   ): Promise<ApiResponse<void>> =>
     apiRequest('staff/update', { staffId, ...data } as unknown as Record<string, unknown>),
 };
@@ -1265,8 +1271,9 @@ export const payrollApi = {
   ): Promise<ApiResponse<{ finalized: number }>> =>
     apiRequest('payroll/finalize', { year, month, payDate, staff }),
 
-  reopen: (year: number, month: number, staffId: string): Promise<ApiResponse<void>> =>
-    apiRequest('payroll/reopen', { year, month, staffId }),
+  // netPay には画面で見た差引支給額を送る。確定した内容がほかの画面で変わっていれば、取り消さない
+  reopen: (year: number, month: number, staffId: string, netPay?: number): Promise<ApiResponse<void>> =>
+    apiRequest('payroll/reopen', { year, month, staffId, netPay }),
 
   // before には、画面を開いたときの inputs を送る。ほかの画面で変わっていれば、保存されずエラーになる
   saveIncentives: (
@@ -1291,11 +1298,12 @@ export const payrollApi = {
   settings: (): Promise<ApiResponse<{ settings: PayrollSettings[]; rates: PayrollRates[] }>> =>
     apiRequest('payroll/settings', {}),
 
-  saveSettings: (settings: PayrollSettings): Promise<ApiResponse<void>> =>
-    apiRequest('payroll/settings/save', { ...settings }),
+  // before には、欄に入れたときの登録の一覧を送る。ほかの画面で変わっていれば、保存されずエラーになる
+  saveSettings: (settings: PayrollSettings, before: PayrollSettings[]): Promise<ApiResponse<void>> =>
+    apiRequest('payroll/settings/save', { ...settings, before }),
 
-  saveRates: (rates: PayrollRates): Promise<ApiResponse<void>> =>
-    apiRequest('payroll/rates/save', { ...rates }),
+  saveRates: (rates: PayrollRates, before: PayrollRates[]): Promise<ApiResponse<void>> =>
+    apiRequest('payroll/rates/save', { ...rates, before }),
 
   // 確定した給与明細。まだなければ slip は null
   payslip: (year: number, month: number): Promise<ApiResponse<{ slip: PayrollSlip | null }>> =>

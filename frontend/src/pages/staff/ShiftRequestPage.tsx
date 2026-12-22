@@ -50,7 +50,7 @@ export function ShiftRequestPage() {
   const [existing, setExisting] = useState<ShiftRequest | null>(null);
   // スタッフが現在チェックを入れている希望休の日付セット (pending のみ編集可)
   const [selectedDates, setSelectedDates] = useState<Set<string>>(new Set());
-  // 有給: この月の状況（残日数・承認済み・却下など）と、承認待ちにする日の選択
+  // 有給: この月の状況（承認待ち・承認済み・却下の日）と、承認待ちにする日の選択
   // 取得に失敗した場合は null のままにし、有給は送らない（承認待ちの有給を誤って取り下げないため）
   const [paidState, setPaidState] = useState<PaidLeaveMonthState | null>(null);
   const [selectedPaid, setSelectedPaid] = useState<Set<string>>(new Set());
@@ -111,7 +111,7 @@ export function ShiftRequestPage() {
     const found = res.data?.[0] ?? null;
     const offSet = pendingOffDateSet(found?.offDays);
     if (paidRes.success && paidRes.data) {
-      const state = paidLeaveMonthState(paidRes.data.balance, paidRes.data.history || [], targetYearMonth);
+      const state = paidLeaveMonthState(paidRes.data.history || [], targetYearMonth);
       setPaidState(state);
       setSelectedPaid(new Set(state.pendingDates));
       // 同じ日が希望休と有給の両方になっている場合は有給を優先（サーバーと同じ扱い）
@@ -137,9 +137,6 @@ export function ShiftRequestPage() {
     && remarks === (existing?.remarks || '')
   );
   useLeaveGuard(hasUnsavedChanges);
-
-  const paidLimit = paidState?.limitForMonth ?? 0;
-  const paidRemainingToPick = Math.max(0, paidLimit - selectedPaid.size);
 
   const toggleDate = (date: string) => {
     if (lockedDayMap.has(date) || paidApproved.has(date)) return; // 承認済み（希望休・有給）は変更不可
@@ -168,14 +165,6 @@ export function ShiftRequestPage() {
       setSelectedPaid(prev => { const next = new Set(prev); next.delete(date); return next; });
       return;
     }
-    if (selectedPaid.size >= paidLimit) {
-      setMessage({
-        type: 'error',
-        // スタッフには有給の日数を見せない（管理者の指示）
-        text: 'これ以上は有給を選べません。有給の日数については管理者に相談してください。',
-      });
-      return;
-    }
     setSelectedDates(prev => {
       if (!prev.has(date)) return prev;
       const next = new Set(prev);
@@ -189,6 +178,11 @@ export function ShiftRequestPage() {
     if (!staff) return;
     if (!isOpen) {
       setMessage({ type: 'error', text: `提出期限を過ぎています（期限: ${deadline}）` });
+      return;
+    }
+    // 備考は希望休の日と一緒に保存されるので、希望休の日がなければ残らない
+    if (remarks.trim() && remarks !== existing?.remarks && selectedDates.size === 0 && lockedDayMap.size === 0) {
+      setMessage({ type: 'error', text: '備考は、希望休の日があるときだけ残ります。希望休の日を選ぶか、管理者に直接伝えてください' });
       return;
     }
     setIsSubmitting(true);
@@ -384,9 +378,7 @@ export function ShiftRequestPage() {
                 {mode === 'off'
                   ? '休みを希望する日をタップしてください。'
                   : paidState
-                    ? (paidRemainingToPick > 0
-                        ? '有給で休みたい日をタップしてください。'
-                        : <span className="text-danger">これ以上は有給を選べません。有給の日数については管理者に相談してください。</span>)
+                    ? '有給で休みたい日をタップしてください。'
                     : '有給の情報を読み込めませんでした。画面を更新してください。'}
               </p>
             </div>

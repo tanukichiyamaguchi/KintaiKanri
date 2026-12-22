@@ -6,13 +6,14 @@ import { useSave } from '../../hooks/useSave';
 import { FetchError, Field, Header, Loading, MonthSelect, Notice, Segmented, Spinner } from '../../components/common';
 import { formatMinutesAsTime, parseYen } from '../../utils/calculations';
 import { formatYearMonth } from '../../utils/yearMonth';
+import { ResultToast, type ResultMessage } from './ResultToast';
 
 /** 給与計算に使う決まりと保険料率。どちらも「何月分の給与から使うか」を付けて残す。 */
 export function SettingsPage() {
   const { data, error, isFresh, reload } = useFetch(payrollApi.settings);
-  const [done, setDone] = useState('');
+  const [message, setMessage] = useState<ResultMessage | null>(null);
   const onSaved = (text: string) => {
-    setDone(text);
+    setMessage({ type: 'success', text });
     reload();
   };
 
@@ -21,13 +22,11 @@ export function SettingsPage() {
       <Header title="システム設定" backTo="/admin/more" backLabel="その他" backMobileOnly />
 
       <main className="page-content">
-        <div className="space-y-3 empty:hidden">
-          {done && <Notice type="success">{done}</Notice>}
-          {error && <FetchError error={error} onRetry={reload} />}
-        </div>
         {/* 今の登録内容が分からないまま保存しないよう、取得できるまで入力欄を出さない */}
         {!data ? (
-          !error && (
+          error ? (
+            <FetchError error={error} onRetry={reload} />
+          ) : (
             <div className="card mt-2">
               <Loading message="読み込み中..." />
             </div>
@@ -39,6 +38,7 @@ export function SettingsPage() {
           </>
         )}
       </main>
+      <ResultToast message={message} setMessage={setMessage} reloadError={data && error} onReload={reload} />
     </div>
   );
 }
@@ -59,9 +59,12 @@ function useMonthInput<T extends { effectiveMonth: string }, I>(saved: T[], toIn
   const [effectiveMonth, setEffectiveMonth] = useState('');
   const [input, setInput] = useState(() => toInput(saved[0]));
   const [isEdited, setIsEdited] = useState(false);
+  const [before, setBefore] = useState(saved);
   return {
     effectiveMonth,
     input,
+    /** 欄に入れたときの登録の一覧（保存するときに送り、その後にほかの画面で変わっていないかを確かめてもらう） */
+    before,
     update: (change: Partial<I>) => {
       setInput(prev => ({ ...prev, ...change }));
       setIsEdited(true);
@@ -72,6 +75,7 @@ function useMonthInput<T extends { effectiveMonth: string }, I>(saved: T[], toIn
         if (isEdited && !confirm(question)) return;
         setInput(toInput(saved.find(row => row.effectiveMonth <= month)));
         setIsEdited(false);
+        setBefore(saved);
       }
       setEffectiveMonth(month);
     },
@@ -101,7 +105,7 @@ function parseHoursMinutes(hours: string, minutes: string): number | null {
 }
 
 function RulesForm({ saved, isFresh, onSaved }: FormProps<PayrollSettings>) {
-  const { effectiveMonth, input, update, selectMonth, reset } = useMonthInput(saved, toRulesInput);
+  const { effectiveMonth, input, before, update, selectMonth, reset } = useMonthInput(saved, toRulesInput);
   const { holidays, hours, minutes, variableHours, prorationMethod } = input;
   const { isSaving, error, setError, save } = useSave();
 
@@ -114,7 +118,7 @@ function RulesForm({ saved, isFresh, onSaved }: FormProps<PayrollSettings>) {
     if (annualHolidays === null) return setError('年間休日数を、数字で入力してください');
     if (!dailyMinutes) return setError('1 日の所定労働時間を、「時間」は整数、「分」は 0〜59 の整数で入力してください（例: 7 時間 30 分）');
     if (variableHours === null) return setError('変形労働時間制の「あり」「なし」を選んでください');
-    const res = await save(() => payrollApi.saveSettings({ effectiveMonth, annualHolidays, dailyMinutes, variableHours, prorationMethod }));
+    const res = await save(() => payrollApi.saveSettings({ effectiveMonth, annualHolidays, dailyMinutes, variableHours, prorationMethod }, before));
     if (!res.success) return;
     reset();
     onSaved(`${formatYearMonth(effectiveMonth)}分からの「給与計算の決まり」を保存しました`);
@@ -215,7 +219,7 @@ const toRatesInput = (row?: PayrollRates): Record<string, string> =>
   Object.fromEntries(RATE_FIELDS.map(({ key }) => [key, row ? String(row[key]) : '']));
 
 function RatesForm({ saved, isFresh, onSaved }: FormProps<PayrollRates>) {
-  const { effectiveMonth, input: texts, update, selectMonth, reset } = useMonthInput(saved, toRatesInput);
+  const { effectiveMonth, input: texts, before, update, selectMonth, reset } = useMonthInput(saved, toRatesInput);
   const { isSaving, error, setError, save } = useSave();
   // 選んだ月の率がまだ登録されていないときに、欄に入れてある、それより前の月からの率
   const older = effectiveMonth && !saved.some(row => row.effectiveMonth === effectiveMonth)
@@ -233,7 +237,7 @@ function RatesForm({ saved, isFresh, onSaved }: FormProps<PayrollRates>) {
     }
     if (older && RATE_FIELDS.every(({ key }) => rates[key] === older[key])
       && !confirm(`率が、${formatYearMonth(older.effectiveMonth)}分からの登録とすべて同じです。${formatYearMonth(effectiveMonth)}分の率を、表で確かめましたか？`)) return;
-    const res = await save(() => payrollApi.saveRates(rates));
+    const res = await save(() => payrollApi.saveRates(rates, before));
     if (!res.success) return;
     reset();
     onSaved(`${formatYearMonth(effectiveMonth)}分からの保険料率を保存しました`);
