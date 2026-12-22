@@ -139,15 +139,24 @@ function workSpans_(clockIn, clockOut, breakMinutes) {
  * 時刻に誤りがあれば timeError に理由を入れ、実働は 0 にする。
  */
 function attendanceFacts_(row) {
-  const clockIn = row ? formatTimeOnly_(row.clock_in) : '';
-  const clockOut = row ? formatTimeOnly_(row.clock_out) : '';
-  const breakMinutes = Math.max(0, safeNumber_(row && row.break_minutes, 0));
-  const facts = { clockIn: clockIn, clockOut: clockOut, breakMinutes: breakMinutes, workMinutes: 0, nightMinutes: 0, timeError: '' };
+  const entry = attendanceEntryFromRow_(row);
+  const clockIn = entry.clockIn;
+  const clockOut = entry.clockOut;
+  const breakMinutes = entry.breakMinutes;
+  // シートの「休憩分」（読めない値は NaN）。計算に使う休憩と違うときに知らせる
+  const cell = row && row.break_minutes !== undefined ? row.break_minutes : '';
+  const sheetBreak = cell === '' ? '' : (cell instanceof Date ? NaN : Number(cell));
+  const facts = {
+    clockIn: clockIn, clockOut: clockOut, breakMinutes: breakMinutes, sheetBreak: sheetBreak,
+    workMinutes: 0, nightMinutes: 0, timeError: '',
+  };
   const readable = function (t) { return !t || /^([01]\d|2[0-3]):[0-5]\d$/.test(t); };
   if (!readable(clockIn) || !readable(clockOut)) {
     facts.timeError = '出勤か退勤の時刻を読み取れません';
   } else if (clockIn && clockOut && clockOut < clockIn && clockOut > LATEST_NEXT_DAY_CLOCK_OUT) {
     facts.timeError = '退勤が出勤より前の時刻です';
+  } else if (entry.breakMinutesIsManual && isNaN(sheetBreak)) {
+    facts.timeError = '休憩の分数を読み取れません';
   } else if (clockIn && clockOut) {
     const start = parseHHMMToMinutes_(clockIn);
     const end = start + minutesBetween_(clockIn, clockOut);
@@ -396,6 +405,10 @@ function judgeWorkDay_(d, dailyMinutes) {
     issue('warning', '承認した申請の時刻と、勤怠の時刻が違います',
       '申請 ' + formatTimeOnly_(different.actual_start) + '〜' + formatTimeOnly_(different.actual_end)
         + '・勤怠 ' + d.clockIn + '〜' + d.clockOut);
+  }
+  if (d.clockIn && d.sheetBreak !== '' && d.sheetBreak !== d.breakMinutes) {
+    issue('warning', '勤怠シートの休憩が、自動の休憩と違います（自動のほうで計算しています。実際の休憩が違うときは、出勤簿の画面で直してください）',
+      'シート ' + (isNaN(d.sheetBreak) ? '読み取れない値' : d.sheetBreak + '分') + '・自動 ' + d.breakMinutes + '分');
   }
   const legalBreak = d.workMinutes > 8 * 60 ? 60 : (d.workMinutes > 6 * 60 ? 45 : 0);
   if (d.clockIn && d.breakMinutes < legalBreak) {

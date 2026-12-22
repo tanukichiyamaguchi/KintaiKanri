@@ -61,14 +61,14 @@ export function createShop({ now = '2026-12-10 12:00', settings = {} } = {}) {
       }
       gas.setSheet('シフト_' + ym.replace('-', ''), table);
     },
-    /** 勤怠を直接書く。days: { 日: ['10:00', '19:00', 休憩分] } */
+    /** 勤怠を直接書く。days: { 日: ['10:00', '19:00', 休憩分, 備考, 休憩手動] }。手動でなければ、計算には自動の休憩を使う。 */
     work(ym, id, days) {
-      Object.entries(days).forEach(([d, [clockIn, clockOut, breakMinutes = 60, remarks = '']]) => {
+      Object.entries(days).forEach(([d, [clockIn, clockOut, breakMinutes = 60, remarks = '', manual = false]]) => {
         gas.evaluate(`(function () {
           const sheet = getAttendanceSheet(${Number(ym.slice(0, 4))}, ${Number(ym.slice(5))});
           const date = '${ym}-${pad(d)}';
           sheet.appendRow(toTableRow_({ headers: getHeaderRow_(sheet) }, {
-            date: date, staff_id: ${JSON.stringify(id)}, name: '', break_minutes: ${breakMinutes}, break_minutes_is_manual: false,
+            date: date, staff_id: ${JSON.stringify(id)}, name: '', break_minutes: ${JSON.stringify(breakMinutes)}, break_minutes_is_manual: ${manual},
             clock_in: attendanceTimeCell_(date, ${JSON.stringify(clockIn)}), clock_out: attendanceTimeCell_(date, ${JSON.stringify(clockOut)}),
             work_minutes: 0, is_holiday: false, remarks: ${JSON.stringify(remarks)}, source: 'punch',
           }));

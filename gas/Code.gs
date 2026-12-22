@@ -3425,16 +3425,28 @@ function menuProcessPaidLeaveGrants() {
 // 退勤が出勤より前の時刻のとき、翌日の退勤とみなすのはこの時刻まで（入れ間違いを長時間勤務にしないため）
 const LATEST_NEXT_DAY_CLOCK_OUT = '05:00';
 
-/** 勤怠シートの 1 行を、画面とやり取りする値にそろえる。 */
+/**
+ * 勤怠シートの 1 行を、画面とやり取りする値にそろえる。
+ * 手動で直していない休憩は、シートの分数ではなく、出勤・退勤から決まる法定の時間にする
+ * （シートで時刻だけを直しても、画面・出勤簿・給与の休憩がそろうように）。
+ * 出勤か退勤がまだない行は、「休憩手動」の印があっても手動とみなさない（画面からの保存と同じ）。
+ */
 function attendanceEntryFromRow_(row) {
   const remarks = row ? row.remarks : '';
-  return {
+  const entry = {
     clockIn: row ? formatTimeOnly_(row.clock_in) : '',
     clockOut: row ? formatTimeOnly_(row.clock_out) : '',
-    breakMinutes: safeNumber_(row && row.break_minutes, 0),
-    breakMinutesIsManual: !!row && row.break_minutes_is_manual === true,
+    breakMinutes: Math.max(0, safeNumber_(row && row.break_minutes, 0)),
+    breakMinutesIsManual: false,
     remarks: remarks instanceof Date ? formatDateOnly_(remarks) : String(remarks || ''),
   };
+  if (entry.clockIn && entry.clockOut) {
+    entry.breakMinutesIsManual = row.break_minutes_is_manual === true;
+    if (!entry.breakMinutesIsManual) {
+      entry.breakMinutes = computeLegalBreakMinutes_(minutesBetween_(entry.clockIn, entry.clockOut));
+    }
+  }
+  return entry;
 }
 
 /** 画面から送られた 1 日分。休憩は、手動で直していなければ法定の時間にする。 */

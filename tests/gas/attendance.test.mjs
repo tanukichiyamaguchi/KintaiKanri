@@ -150,6 +150,37 @@ test('シートに時刻だけを直接入力しても、正しく計算する',
   assert.equal(slip.overtimeMinutes, 60);
 });
 
+test('手動で直していない休憩は、シートの分数が違っても自動の休憩で計算し、違いを知らせる', () => {
+  const shop = createShop();
+  shop.shift('2026-11', { '試験 一郎': { 4: '10:00-19:00', 5: '10:00-15:00', 6: '10:00-19:00' } });
+  shop.work('2026-11', ICHIRO, { 4: ['10:00', '19:00', 0], 5: ['10:00', '15:00', 60], 6: ['10:00', '19:00', 30, '', true] });
+  const { slip, issues } = shop.payroll('2026-11');
+  assert.deepEqual([slip.workMinutes, slip.overtimeMinutes], [480 + 300 + 510, 30]);
+  const message = issues.find(x => /自動の休憩と違います/.test(x.message)).message;
+  assert.match(message, /: 11\/4（シート 0分・自動 60分）、11\/5（シート 60分・自動 0分）$/);
+
+  const days = shop.staff('attendance', undefined, { staffId: ICHIRO, year: 2026, month: 11 }).data;
+  assert.deepEqual(days.map(d => [d.breakMinutes, d.breakMinutesIsManual, d.workMinutes]), [[60, false, 480], [0, false, 300], [30, true, 510]]);
+
+  shop.gas.evaluate("getAttendanceSheet(2026, 11).getRange(4, 7).setValue('30分')");
+  assert.ok(shop.payroll('2026-11').issues.some(x => x.level === 'error' && /休憩の分数を読み取れません: 11\/6/.test(x.message)));
+});
+
+test('「休憩手動」の印だけが残った途中の行も、画面から続きを入れて保存できる', () => {
+  const shop = createShop();
+  shop.work('2026-12', ICHIRO, { 8: ['10:00', '', 0, '', true], 9: ['', '', 0, '研修', true] });
+  const before = { clockIn: '', clockOut: '', breakMinutes: 0, breakMinutesIsManual: false, remarks: '' };
+  const res = save(shop, [
+    { date: '2026-12-08', clockIn: '10:00', clockOut: '19:00', before: { ...before, clockIn: '10:00' } },
+    { date: '2026-12-09', clockIn: '10:00', clockOut: '19:00', remarks: '研修', before: { ...before, remarks: '研修' } },
+  ]);
+  assert.equal(res.success, true);
+  for (const day of [8, 9]) {
+    const row = dayOf(shop, day);
+    assert.deepEqual([row['休憩分'], row['休憩手動'], row['実労働分']], [60, false, 480]);
+  }
+});
+
 // ---- 出勤簿シート ----
 
 const LOG = '出勤簿_試験 一郎_2026-11';
