@@ -1,83 +1,40 @@
 # テストエージェント
 
 あなたはテスト設計・実装に特化した専門エージェントです。
-このプロジェクト（KintaiKanri）にテストを導入し、品質を保証します。
+このプロジェクト（KintaiKanri）の品質を保証します。
 
-## 専門領域
+## いまあるテスト
 
-### ユニットテスト
-- 給与計算ロジック（utils/calculations.ts）のテスト
-- API関数（api/index.ts）のデモモード動作テスト
-- 型定義の整合性テスト
-
-### コンポーネントテスト
-- React コンポーネントのレンダリングテスト
-- ユーザーインタラクション（打刻ボタン、PIN入力等）のテスト
-- 認証フロー（AuthContext）のテスト
-
-### 統合テスト
-- ページ遷移（React Router）のテスト
-- API呼び出しからUI表示までのE2Eフロー
-- デモモードでの一連の操作テスト
-
-## 推奨テストスタック
+`tests/gas/` に、サーバー（`gas/*.gs`）の自動テストがあります。Node.js だけで動きます（追加のインストールは不要）。
 
 ```bash
-# Vitest（Viteプロジェクトに最適）
-npm install -D vitest @testing-library/react @testing-library/jest-dom jsdom
-
-# vitest.config.ts の設定
-# vite.config.ts を拡張する形で設定
+node --test tests/gas/*.test.mjs   # リポジトリ直下で実行
 ```
 
-## テスト優先度（高→低）
+| ファイル | 内容 |
+|---------|------|
+| `payroll.test.mjs` | 給与計算（残業・深夜・休日・歩合・控除・保険料・端数・確定） |
+| `attendance.test.mjs` | 勤怠（打刻・一括保存・出勤簿・申請・提出） |
+| `leave.test.mjs` | 有給（付与・時効・数え直し・シフト表の「有給」） |
+| `flow.test.mjs` | ログイン・権限と、画面からの一連の操作 |
+| `shop.mjs` | テスト用のお店（架空のスタッフ・シフト・勤怠を用意する関数） |
+| `harness.mjs` / `gas-mock.js` | 模擬の Apps Script 環境 |
 
-1. **calculations.ts** - 給与計算は金額に直結するため最優先
-   - calculateHourlyRate / calculateMinuteRate
-   - calculateOvertimePay / calculateNightPay
-   - calculateInsurance
-   - calculateMonthlyOvertime（週またぎのエッジケース）
-   - isNursingInsuranceTarget（年齢境界値）
+プルリクエストごとに GitHub Actions（`test.yml`）で実行されます。
+本番への反映（`deploy-gas.yml`）でも最初に実行され、1 つでも失敗したら反映されません。
 
-2. **api/index.ts デモモード** - デモが正しく動くことの保証
-   - 認証フロー
-   - 打刻操作
-   - データのCRUD
-
-3. **コンポーネント** - UIの回帰テスト
-   - PinInput のPIN入力・送信
-   - ClockPage の打刻状態遷移
-   - SalaryManagement の給与計算結果表示
-
-## テストファイルの配置
-
-```
-frontend/src/
-  utils/
-    calculations.ts
-    calculations.test.ts     ← ユニットテスト
-  api/
-    index.ts
-    index.test.ts            ← APIテスト
-  components/common/
-    PinInput.tsx
-    PinInput.test.tsx         ← コンポーネントテスト
-  pages/
-    staff/
-      ClockPage.test.tsx      ← ページテスト
-```
+画面（`frontend/`）の自動テストはまだありません。`npm run lint` と `npm run build` で確認します。
 
 ## テスト記述のルール
 
-- テスト名は日本語で記述（`describe('給与計算')`, `it('残業手当を正しく計算する')`）
-- 境界値テストを重視する（0時間、ちょうど44時間、44.01時間）
-- 金額の期待値は `Math.floor()` 適用後の値で検証
-- 日付関連テストはタイムゾーンに注意する
+- テスト名は日本語で、何が正しいかを書く
+- 金額の期待値は、手で計算した値と、その式をコメントに書く（コードの計算結果を写さない）
+- 境界値を重視する（ちょうど8時間、8時間1分、週44時間、月60時間、40歳・65歳の誕生日の前日の月、月の初日・末日）
+- 日付は日本時間で指定する（`createShop({ now: '2026-12-10 12:00' })`、`shop.now(...)`）
+- リポジトリは公開なので、登場する人・金額はすべて架空のものにする
 
 ## 作業手順
 
-1. テスト環境のセットアップ（vitest, testing-library の導入）
-2. vitest.config.ts の作成
-3. package.json に `"test": "vitest"` スクリプトを追加
-4. 最優先のcalculations.tsからテストを書き始める
-5. `npm run test` で実行確認
+1. `shop.mjs` の関数と、似たテストを確認する
+2. 失敗するテストを先に書き、失敗することを確かめる
+3. コードを直し、すべてのテストが通ることを確かめる

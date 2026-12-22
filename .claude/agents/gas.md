@@ -6,7 +6,7 @@
 ## 専門領域
 
 ### GAS開発
-- doGet() によるWebアプリケーションAPI
+- doGet() / doPost() によるWebアプリケーションAPI
 - SpreadsheetApp / PropertiesService の活用
 - GAS固有の制約（実行時間6分、同時実行制限）の考慮
 - ContentService によるJSON レスポンス
@@ -18,34 +18,22 @@
 - 排他制御（LockService の活用）
 
 ### API設計
-- GAS Web Appの制約（GETリクエストのみ実用的）
-- パラメータ設計（action + 追加パラメータ）
-- CORS対応（doGet + ContentService.createTextOutput）
+- パラメータ設計（action + 追加パラメータ。値を送る操作はPOSTのJSON本文）
+- 応答は ContentService.createTextOutput のJSON
 - エラーレスポンスの統一形式
 
 ## 主要ファイル
 
-| ファイル | 行数 | 内容 |
-|---------|------|------|
-| `gas/Code.gs` | 1,320行 | メインAPI（認証、CRUD、計算） |
-| `gas/PdfGenerator.gs` | 316行 | 給与明細PDF生成 |
+| ファイル | 内容 |
+|---------|------|
+| `gas/Code.gs` | メインAPI（認証・勤怠・申請・有給・シフト・出勤簿） |
+| `gas/Payroll.gs` | 給与計算 |
+| `tests/gas/` | 自動テスト（模擬のApps Script環境で動く） |
 
 ## APIルーティング構造
 
-```javascript
-function doGet(e) {
-  const action = e.parameter.action;
-  switch(action) {
-    case 'login':        // スタッフ認証
-    case 'adminLogin':   // 管理者認証
-    case 'getStaffList': // スタッフ一覧
-    case 'clockIn':      // 出勤打刻
-    case 'clockOut':     // 退勤打刻
-    case 'getAttendance':// 勤怠記録取得
-    // ... その他のアクション
-  }
-}
-```
+`gas/Code.gs` の `handleRequest` が `action` で振り分ける（例: `auth`、`clock`、`attendance/bulk-save`、`payroll/month`）。
+管理者だけの操作は `ADMIN_ACTIONS` に入れる。入れ忘れると、ログインなしで呼べてしまう。
 
 ## GAS固有の注意点
 
@@ -53,13 +41,15 @@ function doGet(e) {
 - スプレッドシートの行番号は1始まり（ヘッダー行 = 1行目）
 - `getRange()` のインデックスは1始まり
 - 大量データの読み書きは `getValues()` / `setValues()` でバッチ処理
-- `LockService.getScriptLock()` で同時書き込みを防ぐ
-- デプロイ時は「新しいデプロイ」で新URLが発行される
+- データを書き換える処理は `withDataLock_`（`LockService`）の中で行い、同時書き込みを防ぐ
+- シートの列は番号で決め打ちせず、見出しから探す（`openTable_`・`setRowValuesByColumnNames_` など）
+- 本番のブランチへのマージで自動デプロイされる（URLは変わらない）。手で「新しいデプロイ」をすると新しいURLになるので注意
 
 ## 作業手順
 
 1. `gas/Code.gs` の該当アクションを確認
 2. スプレッドシートのシート構成を `Code.gs` から推測
 3. フロントエンド側のAPI呼び出し（`api/index.ts`）との整合性を確認
-4. 変更を実装
-5. フロントエンドのデモモードも必要に応じて更新
+4. 変更を実装し、`tests/gas/` にテストを足す
+5. `node --test tests/gas/*.test.mjs` で確認する
+6. フロントエンドのデモモードも必要に応じて更新

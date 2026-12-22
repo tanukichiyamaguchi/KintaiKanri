@@ -18,13 +18,13 @@
 - デモモードとAPIモードの挙動差異
 
 ### 計算ロジックバグ
-- 給与計算の端数処理（Math.floor の適用漏れ）
+- 給与計算の端数処理（手当・保険料・控除で決まりが違う。`gas/Payroll.gs` の roundPay_ / roundPremium_ / floorYen_）
 - 日付計算のタイムゾーン問題（UTC vs ローカル）
 - 週またぎの残業時間計算
 - 月末日の境界条件
 
 ### GASバックエンドバグ
-- doGet() のパラメータ解析エラー
+- doGet() / doPost() のパラメータ解析エラー
 - スプレッドシートの行/列ズレ
 - 同時アクセス時のデータ競合
 
@@ -51,13 +51,14 @@ cd frontend && npm run lint 2>&1
 ```bash
 cd frontend && npm run build   # TypeScript型チェック + ビルド
 cd frontend && npm run lint    # ESLint検証
+node --test tests/gas/*.test.mjs   # サーバー（gas/）の自動テスト（リポジトリ直下で実行）
 ```
 
 ## よくあるバグパターン
 
 ### 日付関連
 - `new Date(dateStr)` がUTC解釈されてしまう問題
-  → `formatLocalDate()` を使用して YYYY-MM-DD 形式で処理する
+  → `utils/calculations.ts` の `toJapanTime()`（いまの日時）・`formatLocalDate()`（暦の計算）を使う
 - 月の値が 0-indexed（JavaScriptのDate）vs 1-indexed（表示用）の混同
 
 ### 状態管理
@@ -77,7 +78,7 @@ cd frontend && npm run lint    # ESLint検証
 
 ## 修正時の注意
 
-- テストがないため、`npm run build` の成功が最低限の品質保証
+- サーバー（gas/）の不具合は、`tests/gas/` に再現するテストを足してから直す
 - 1つのバグ修正で複数ファイルに影響する場合、すべて修正する
 - 型定義の変更は影響範囲が大きいので慎重に行う
 - GAS側（gas/Code.gs）の修正はフロントエンドとの整合性を必ず確認する

@@ -6,7 +6,6 @@ name: Deploy GAS (Apps Script)
 on:
   push:
     branches:
-      - main
       - claude/attendance-tracking-app-PquFH
     paths:
       - 'gas/**'
@@ -30,6 +29,8 @@ permissions:
 
 jobs:
   deploy:
+    # 手動で実行するときも、本番のブランチ（既定のブランチ）だけ
+    if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -39,6 +40,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
+
+      # 計算の誤りを本番に出さないため、1 つでも失敗したらここで止める
+      - name: Test
+        run: node --test tests/gas/*.test.mjs
 
       - name: Install clasp
         run: npm install -g @google/clasp@2.4.2

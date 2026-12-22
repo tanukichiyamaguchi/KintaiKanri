@@ -1,6 +1,6 @@
 # GAS 自動デプロイのセットアップ手順
 
-これを一度だけ設定すると、以後は `main` / `claude/attendance-tracking-app-PquFH`
+これを一度だけ設定すると、以後は本番のブランチ `claude/attendance-tracking-app-PquFH`
 への push で `gas/` 配下が変更されるたびに、GitHub Actions が自動で
 Apps Script へ反映＋全ウェブアプリのデプロイを更新します（Web App URL は維持）。
 
@@ -52,13 +52,14 @@ GitHub の本リポジトリ → **Settings → Secrets and variables → Action
 
 ## これで完了
 
-以降は `gas/` 配下を変更して push するだけで:
+以降は `gas/` 配下を変更して本番のブランチへ push（マージ）するだけで:
 
-1. `clasp push` でスクリプトが Apps Script に反映される
+1. 自動テスト（`tests/gas/`）が実行される。1 つでも失敗したら、ここで止まる
+2. `clasp push` でスクリプトが Apps Script に反映される
    （メニュー関数「出勤簿を再生成」等は即座に最新コードを使用）
-2. CI が `clasp deployments` を読み、**@HEAD を除く全 versioned デプロイ**を
+3. CI が `clasp deployments` を読み、**@HEAD を除く全 versioned デプロイ**を
    既存 ID のまま再デプロイ（**URL は変わらない**）
-3. フロント側からの POST（打刻 等）は次回呼び出しから最新コードで動作する
+4. フロント側からの POST（打刻 等）は次回呼び出しから最新コードで動作する
 
 ---
 

@@ -47,9 +47,8 @@ cd frontend && npm run build
 
 | 対象 | 課題 | 改善策 |
 |------|------|--------|
-| SalaryManagement.tsx | 全スタッフの給与を一括計算 | useMemo で計算結果をキャッシュ |
 | AttendanceManagement.tsx | 月次データの全件取得 | ページネーションの導入 |
-| api/index.ts | 毎回fetchする | SWR/キャッシュの導入 |
+| api/index.ts | サーバーの応答に数秒かかる | 前回の内容をすぐ表示する（api/cache.ts。給与など機密の高いものは保存しない） |
 | Clock.tsx | アナログ時計の毎秒レンダリング | requestAnimationFrame |
 | gas/Code.gs | シート全行読み込み | 範囲指定読み込み |
 

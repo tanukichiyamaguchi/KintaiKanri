@@ -17,19 +17,18 @@
 - 残業時間・深夜時間の集計
 - 有給休暇の取得状況
 
-### jsPDF活用
-- テーブルレイアウトの実装
-- 日本語フォント対応
-- A4サイズの適切なマージン設定
-- 複数ページ対応
+### 印刷
+- 画面のHTMLを、ブラウザの印刷機能で印刷・PDF保存する（PDF生成のライブラリは使わない）
+- A4サイズ・1人1ページ。印刷用のCSSは `frontend/src/index.css` の `@media print`
 
 ## 主要ファイル
 
 | ファイル | 内容 |
 |---------|------|
-| `gas/PdfGenerator.gs` | GAS側PDF生成（Google Docs経由） |
-| `frontend/src/pages/admin/SalaryManagement.tsx` | フロントエンドPDF生成呼び出し |
-| `frontend/src/pages/staff/MyPage.tsx` | スタッフ向けPDFダウンロード |
+| `frontend/src/components/common/Payslip.tsx` | 給与明細（管理者・スタッフ共通） |
+| `frontend/src/pages/admin/SalaryManagement.tsx` | 管理者の給与計算・明細の印刷 |
+| `frontend/src/pages/staff/MyPage.tsx` | スタッフ向けの給与明細 |
+| `gas/Code.gs` の `buildAttendanceLog_` | 出勤簿シート |
 
 ## 給与明細の必須項目
 
@@ -38,23 +37,25 @@
 |------|--------|
 | 基本給 | baseSalary |
 | 残業手当 | overtimePay |
+| 所定外手当 | extraPay |
 | 深夜手当 | nightPay |
 | 休日手当 | holidayPay |
-| 通勤手当 | transportation |
-| インセンティブ | incentive |
-| **総支給額** | **grossPay** |
+| 歩合・歩合の割増 | incentive / incentivePremium |
+| 交通費 | transportation |
+| 欠勤控除・遅刻早退控除（マイナス） | absenceDeduction / lateEarlyDeduction |
+| **支給合計** | **grossPay** |
 
 ### 控除
 | 項目 | 変数名 |
 |------|--------|
 | 健康保険 | healthInsurance |
+| 子ども・子育て支援金 | childSupport |
 | 介護保険 | nursingInsurance |
 | 厚生年金 | pension |
 | 雇用保険 | employmentInsurance |
 | 所得税 | incomeTax |
 | 住民税 | residentTax |
-| 遅刻控除 | lateDeduction |
-| 早退控除 | earlyLeaveDeduction |
+| 年末調整 | yearEndAdjustment |
 | **控除合計** | **totalDeduction** |
 
 ### 差引
@@ -64,8 +65,7 @@
 
 ## 作業手順
 
-1. 既存のPDF生成コードを確認（gas/PdfGenerator.gs）
-2. フロントエンドのPDF呼び出し箇所を確認
-3. SalaryRecord 型で利用可能なデータを確認
-4. レイアウトを実装・修正
-5. 実際にPDFを生成してレイアウトを確認
+1. `Payslip.tsx` と `index.css` の印刷用の指定を確認
+2. `types/index.ts` で利用可能なデータを確認
+3. レイアウトを実装・修正
+4. ブラウザの印刷プレビュー（A4）でレイアウトを確認
