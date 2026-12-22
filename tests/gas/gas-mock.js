@@ -312,13 +312,19 @@
     remove: k => { cache.delete(k); },
   };
   globalThis.CacheService = { getScriptCache: () => cacheApi };
-  const lock = {
-    tryLock: () => !__host.lockBusy,
-    waitLock: () => { if (__host.lockBusy) throw new Error('ロックのタイムアウト'); },
-    releaseLock: () => { __host.steps.push('ロックを外す'); },
-    hasLock: () => true,
+  // __host.lockBusy: true なら、すべてのロックがほかの処理に使われている。'user' か 'script' なら、その種類だけ
+  const lockOf = kind => {
+    const isBusy = () => __host.lockBusy === true || __host.lockBusy === kind;
+    return {
+      tryLock: () => !isBusy(),
+      waitLock: () => { if (isBusy()) throw new Error('ロックのタイムアウト'); },
+      releaseLock: () => { __host.steps.push('ロックを外す'); },
+      hasLock: () => true,
+    };
   };
-  globalThis.LockService = { getScriptLock: () => lock, getUserLock: () => lock, getDocumentLock: () => lock };
+  const scriptLock = lockOf('script');
+  const userLock = lockOf('user');
+  globalThis.LockService = { getScriptLock: () => scriptLock, getUserLock: () => userLock };
   const triggers = [];
   globalThis.ScriptApp = {
     getProjectTriggers: () => triggers.slice(),

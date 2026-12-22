@@ -25,6 +25,16 @@ test('打刻: 秒を切り捨てて記録し、休憩は法定の時間を引く
   assert.match(clock(shop, 'clock_out').error, /既に退勤打刻/);
 });
 
+test('打刻: 休憩は、6 時間までは引かず、6 時間を超えたら 45 分、8 時間 45 分を超えたら 60 分引く', () => {
+  for (const [end, rest, work] of [['16:00', 0, 360], ['16:01', 45, 316], ['18:45', 45, 480], ['18:46', 60, 466]]) {
+    const shop = createShop({ now: '2026-12-10 10:00' });
+    clock(shop, 'clock_in');
+    shop.now('2026-12-10 ' + end);
+    assert.equal(clock(shop, 'clock_out').success, true);
+    assert.deepEqual([dayOf(shop, 10)['休憩分'], dayOf(shop, 10)['実労働分']], [rest, work], end);
+  }
+});
+
 test('打刻: 端末の時計がずれていたら、サーバーの時刻で記録する', () => {
   const shop = createShop({ now: '2026-12-10 10:00' });
   clock(shop, 'clock_in', '2026-12-10T09:00:00+09:00');

@@ -149,6 +149,37 @@ test('時効が 2 回済んだ後の変更は、古い付与分から順に、�
   change(() => update(shop, '2026-11-02', 'rejected'), -5, -10);
 });
 
+test('時効の後の変更: 手で直した日数があっても、残日数と「失効」の、正しいほうを直す', () => {
+  const state = shop => [cell(shop), ...shop.gas.rows('有給付与履歴').filter(r => r['区分'] === '失効').map(r => r['日数'])];
+  const tenDays = [...AUGUST, '2026-08-10', '2026-08-11', '2026-08-12', '2026-08-13', '2026-08-14'];
+  // 時効の後に手で足した 2 日は、消えた付与分には関係ない: 8/3 を取り消すと、その 1 日が消えたことになる
+  let shop = lapsedShop({ used: tenDays, lapsed: 0 });
+  assert.equal(saveBalance(shop, 25).success, true);
+  assert.equal(update(shop, '2026-08-03', 'rejected').success, true);
+  assert.deepEqual(state(shop), [25, -1]);
+  // 時効の日に手で減らした 1 日は、新しい付与分から引いてある
+  shop = lapsedShop({ used: tenDays, lapsed: 0 });
+  shop.now('2026-10-01 15:00');
+  assert.equal(saveBalance(shop, 22).success, true);
+  shop.now('2026-10-03 12:00');
+  assert.equal(update(shop, '2026-08-03', 'rejected').success, true);
+  assert.deepEqual(state(shop), [22, -1]);
+
+  // 1 回目の付与より前に手で足した 3 日がある人。時効はどちらも全部（10 日と 11 日）で、その間に使った 3 日は、手で足した分から
+  shop = createShop({ now: '2024-06-01 12:00' });
+  shop.setStaff(ICHIRO, { hire_date: '2024-04-01', paid_leave_balance: 0 });
+  assert.equal(saveBalance(shop, 3).success, true);
+  shop.now('2026-10-01 09:00');
+  assert.equal(overview(shop).balance, 26); // 3 + 11 + 12
+  ['2026-11-02', '2026-11-04', '2026-11-05'].forEach(date => assert.equal(register(shop, date).success, true));
+  shop.now('2027-10-03 12:00');
+  assert.equal(overview(shop).balance, 26); // 12 + 14
+  assert.deepEqual(state(shop), [26, -10, -11]);
+  // 9/28 も手で足した分から使ったことになり、11 月の 1 日が 2 回目の付与分へ移る
+  assert.equal(register(shop, SEPT_28).data.balance, 26);
+  assert.deepEqual(state(shop), [26, -10, -10]);
+});
+
 test('時効をまたいで登録と取り消しをくり返しても、残日数は、入社日から数え直した日数と同じ', () => {
   const shop = createShop({ now: '2026-08-01 12:00' });
   shop.setStaff(ICHIRO, { hire_date: '2024-04-01', paid_leave_balance: 0 });
@@ -359,6 +390,16 @@ test('シフト表の「有給」: 同じ回に、時効の後の日を取り消
   shop.shift('2026-09', { [NAME]: { 28: '有給' } });
   shop.now('2026-10-05 12:00');
   assert.deepEqual([overview(shop).balance, lapseRow(shop)['日数']], [23, -4]);
+
+  // 時効になる付与分を 1 日も使っていなかったとき
+  const unused = lapsedShop({ used: [], lapsed: -10, balance: 23 });
+  unused.shift('2026-10', { [NAME]: { 5: '有給' } });
+  unused.now('2026-10-04 12:00');
+  assert.deepEqual([overview(unused).balance, lapseRow(unused)['日数']], [22, -10]);
+  unused.shift('2026-10', { [NAME]: { 5: '休' } });
+  unused.shift('2026-09', { [NAME]: { 28: '有給' } });
+  unused.now('2026-10-05 12:00');
+  assert.deepEqual([overview(unused).balance, lapseRow(unused)['日数']], [23, -9]);
 });
 
 test('シフト表の「有給」: 承認待ちだった日は承認済みにし、残日数ちょうどまで登録する', () => {
@@ -379,6 +420,14 @@ test('残日数が足りないときは、承認も登録もしない（登録�
   shop.setStaff(ICHIRO, { paid_leave_balance: 0 });
   assert.match(update(shop, '2026-12-24', 'approved').error, /残り日数が足りません（残り 0 日）/);
   assert.deepEqual([cell(shop), overview(shop).pending], [0, 1]);
+});
+
+test('有給にする日に、出勤の時刻がなくても実労働分が入っていれば、出勤の記録があるとみなして断る', () => {
+  const shop = tenDaysShop();
+  shop.work('2026-12', ICHIRO, { 9: ['', ''], 11: ['', ''] });
+  shop.setCell('勤怠_202612', 1, '実労働分', 480);
+  assert.match(register(shop, '2026-12-09').error, /出勤の記録があるため、有給にできません/);
+  assert.equal(register(shop, '2026-12-11').success, true); // 時刻も分数もない行は、出勤の記録ではない
 });
 
 // ---- 数として読めない残日数 ----

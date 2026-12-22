@@ -126,6 +126,51 @@ test('打刻・申請や有給の承認と取り消しは、次の自動処理�
   assert.equal(log(8)[1], '有給');
 });
 
+test('出勤簿をすべて作り直す（メニュー）: 全員・全部の月を作り、元の勤怠シートは隠す。ほかの処理と重なったら知らせる', () => {
+  const shop = createShop();
+  shop.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-06-01' });
+  shop.work('2026-10', ICHIRO, { 5: ['10:00', '19:00'] });
+  shop.work('2026-11', ICHIRO, { 4: ['10:00', '20:00'] });
+  shop.work('2026-11', HANAKO, { 5: ['09:00', '19:00'] });
+  shop.gas.host.lockBusy = 'script';
+  assert.throws(() => shop.gas.call('rebuildAllAttendanceLogs_'), /ほかの処理が実行中です/);
+  shop.gas.host.lockBusy = false;
+  assert.deepEqual([...shop.gas.call('rebuildAllAttendanceLogs_')].sort(),
+    ['出勤簿_見本 花子_2026-11', '出勤簿_試験 一郎_2026-10', LOG]);
+  assert.deepEqual([shop.gas.values(LOG), shop.gas.values('出勤簿_見本 花子_2026-11')].map(v => [hours(v[33][8]), hours(v[33][10])]), [[9, 1], [9, 1]]);
+  assert.deepEqual([...shop.gas.evaluate('getSpreadsheet().getSheets()')].filter(s => s.isSheetHidden()).map(s => s.getName()), ['勤怠_202610', '勤怠_202611']);
+});
+
+test('出勤簿の自動の作り直し: 1 人分が失敗しても、ほかの人の分は作り、失敗した分は次の回にやり直す。時間がかかるときも、残りは次の回', () => {
+  const shop = createShop();
+  shop.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-06-01' });
+  shop.work('2026-11', ICHIRO, { 4: ['10:00', '20:00'] });
+  shop.work('2026-11', HANAKO, { 5: ['09:00', '19:00'] });
+  const names = [LOG, '出勤簿_見本 花子_2026-11'];
+  const made = () => names.map(name => shop.gas.hasSheet(name));
+  shop.gas.evaluate(`var __rebuild = rebuildAttendanceLogSheet_;
+    rebuildAttendanceLogSheet_ = function (id, ym) { if (id === '${ICHIRO}') throw new Error('書けません'); return __rebuild(id, ym); };`);
+  shop.gas.call('attendanceLogRebuildTrigger');
+  assert.deepEqual(made(), [false, true]);
+  shop.gas.evaluate('rebuildAttendanceLogSheet_ = __rebuild');
+  shop.gas.call('attendanceLogRebuildTrigger');
+  assert.deepEqual(made(), [true, true]);
+
+  // 1 枚に 5 分かかるとき（Apps Script の 1 回の実行は 6 分まで）
+  shop.gas.evaluate(`getSpreadsheet().getSheets().filter(function (s) { return /^出勤簿_/.test(s.getName()); }).forEach(function (s) { getSpreadsheet().deleteSheet(s); })`);
+  for (const id of [ICHIRO, HANAKO]) shop.gas.call('markAttendanceLogDirty_', id, '2026-11');
+  const { host } = shop.gas;
+  const { now } = host;
+  let spent = 0;
+  host.now = () => now() + spent;
+  host.spendMinutes = minutes => { spent += minutes * 60 * 1000; };
+  shop.gas.evaluate('rebuildAttendanceLogSheet_ = function (id, ym) { __host.spendMinutes(5); return __rebuild(id, ym); }');
+  shop.gas.call('attendanceLogRebuildTrigger');
+  assert.equal(made().filter(Boolean).length, 1);
+  shop.gas.call('attendanceLogRebuildTrigger');
+  assert.deepEqual(made(), [true, true]);
+});
+
 test('出勤簿シート: 使わない行と列を残さない。前からある大きなシート・小さなシートも、同じ大きさにそろえる', () => {
   const shop = createShop();
   normalNovember(shop);

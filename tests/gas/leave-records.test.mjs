@@ -67,6 +67,17 @@ test('有給付与履歴: 記録のない長く勤めた人は、時効の過ぎ
   ]);
 });
 
+test('有給付与履歴: 前の版の記録（時効になっていた付与分の行がない）でも、「開始」より前の付与をもう一度足さない', () => {
+  const shop = createShop({ now: '2026-07-09 12:00' });
+  shop.setStaff(ICHIRO, { hire_date: '2022-01-10', paid_leave_balance: 20 }); // 有効な 26 日のうち 6 日は、登録より前に使った
+  [['付与', '2024-07-10', 12, 3, '2年6ヶ月', '2026-07-09', ''], ['付与', '2025-07-10', 14, 4, '3年6ヶ月', '2027-07-09', ''], ['開始', '2026-07-01', 0, '', '', '', 20]]
+    .forEach((row, i) => shop.gas.appendRow('有給付与履歴', [`old-${i}`, ICHIRO, NAME, ...row, '2026-07-01T03:00:00.000Z', '']));
+  assert.deepEqual([overview(shop).balance, ledger(shop).length], [20, 3]);
+  shop.now('2026-07-10 12:00');
+  assert.equal(overview(shop).balance, 30); // 12 日のうち残っていた 6 日が消え、16 日が付く
+  assert.deepEqual(ledger(shop).slice(3).map(r => r.slice(0, 4)), [['失効', '2026-07-10', -6, 3], ['付与', '2026-07-10', 16, 5]]);
+});
+
 test('有給付与履歴: 入社日を直した日の「取消」「付与」「開始」と、残日数を手で直した日の「調整」の、記録の中身', () => {
   const shop = createShop({ now: '2026-12-10 09:30' });
   shop.setStaff(ICHIRO, { hire_date: '2025-06-10', paid_leave_balance: 0 });
@@ -134,6 +145,14 @@ test('有給付与履歴: 入社日から数え直したとき、時効になっ
     ['付与', '2026-12-10', 12, 3, '2年6ヶ月', '2028-12-09', '', '2026-12-10', '入社 2024-06-10 から数えた付与。「開始」の残日数に含まれている'],
     ['開始', '2026-12-10', 0, '', '', '', 23, '2026-12-10', '今日の残日数 23 日（今日までの付与分を含む）。明日からの付与は、入社日をもとに自動で足す'],
   ]);
+  // 1 回目の付与分を 9 日使ってあれば、消えたのは 1 日。10 日とも使ってあれば 0 日
+  for (const [used, lapsed] of [[9, -1], [10, 0]]) {
+    const other = createShop({ now: '2026-12-10 09:30' });
+    other.setStaff(ICHIRO, { hire_date: '2026-09-01', paid_leave_balance: 0 });
+    for (let d = 1; d <= used; d++) other.paidLeave(ICHIRO, `2025-03-${String(d).padStart(2, '0')}`);
+    assert.equal(update(other, { hireDate: '2024-06-10', leaveCheckedFor: '2024-06-10', paidLeaveBalance: 23 }).success, true);
+    assert.deepEqual(ledger(other)[1].slice(0, 3), ['失効', '2026-12-10', lapsed]);
+  }
 });
 
 test('スタッフの追加・入社日の変更: シフト表にもう「有給」がある人は、在籍の期間の日だけを、後で引く日として知らせる', () => {
@@ -267,9 +286,12 @@ test('有給の自動の処理: ほかの処理が動いている間は何もせ
   shop.shift('2026-12', { [NAME]: { 21: '有給' } });
   const state = () => [shop.gas.rows('スタッフマスター')[0]['有給残日数'], leaves(shop).length];
   const run = () => { shop.gas.call('ensurePaidLeaveGrantsCurrent_'); shop.gas.call('ensureShiftPaidLeaveSynced_'); };
-  shop.gas.host.lockBusy = true;
-  run();
-  assert.deepEqual(state(), [0, 0]);
+  // 自動の処理どうし（script）だけでなく、画面からの保存（user）が動いている間も、何もしない
+  for (const busy of [true, 'user', 'script']) {
+    shop.gas.host.lockBusy = busy;
+    run();
+    assert.deepEqual(state(), [0, 0], String(busy));
+  }
   shop.gas.host.lockBusy = false;
 
   // 書き込みに失敗している間

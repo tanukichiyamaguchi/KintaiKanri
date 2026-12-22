@@ -252,6 +252,22 @@ test('スタッフの登録: 同じ氏名・メールアドレスは断る。管
   assert.equal(new Set(master(shop).map(r => r['スタッフID'])).size, 3);
 });
 
+test('自分で登録した人: 登録した日が入社日になり、有給は 0 日から始まって、6 か月後に 10 日付く', () => {
+  const shop = createShop({ now: '2026-12-10 12:00' });
+  const res = shop.staff('auth/register', { name: ' 見本 花子 ', email: ' Hanako@example.com ', password: 'password' });
+  const id = res.staffInfo.staffId;
+  assert.deepEqual(res.staffInfo, { staffId: id, email: 'hanako@example.com', name: '見本 花子', status: 'active' });
+  assert.equal(res.isAdmin, false);
+  const history = () => shop.gas.rows('有給付与履歴').filter(r => r['スタッフID'] === id).map(r => [r['氏名'], r['区分'], r['日数'], r['処理後の残日数']]);
+  assert.deepEqual(history(), [['見本 花子', '開始', 0, 0]]);
+  shop.now('2027-06-09 12:00');
+  shop.gas.call('attendanceLogRebuildTrigger');
+  assert.equal(detail(shop, id).paidLeaveBalance, 0);
+  shop.now('2027-06-10 12:00');
+  assert.equal(detail(shop, id).paidLeaveBalance, 10);
+  assert.deepEqual(history().slice(1), [['見本 花子', '付与', 10, 10]]);
+});
+
 test('スタッフ情報の保存: 直した項目だけが変わり、ほかの項目・ほかの人の行は変わらない', () => {
   const shop = createShop();
   shop.addStaff({ ...hanako, monthly_salary: 200000, transportation: 3000, standard_monthly: 200000, birth_date: '1990-04-01' });
@@ -281,6 +297,34 @@ test('スタッフ情報: 開いて、そのまま保存しても何も変わら
   assert.equal(shop.admin('staff/update', { staffId: HANAKO, standardMonthly: 200000, employmentEnrollment: '', birthDate: '1980-04-01', transportation: 8000, payFromMonth: '2026-12' }).success, true);
   const { slip } = shop.payroll('2026-12', HANAKO);
   assert.deepEqual([slip.transportation, slip.standardMonthly, slip.nursingInsurance > 0, slip.employmentInsurance > 0], [8000, 200000, true, true]);
+});
+
+test('スタッフ情報の保存: いない人・空のメールアドレスは断る。未登録に戻せる項目・まだ決まっていない項目は、空のまま保存できる', () => {
+  const shop = createShop({ now: '2026-12-10 12:00' });
+  shop.addStaff({ ...hanako, hire_date: '', standard_monthly: 200000, monthly_salary: 200000, paid_leave_balance: '3日' });
+  const save = (staffId, body) => shop.admin('staff/update', { staffId, ...body });
+  const before = master(shop);
+  assert.equal(save('S999999', { name: '見本 次郎' }).error, 'スタッフが見つかりません');
+  assert.equal(save(HANAKO, { email: ' ' }).error, 'メールアドレスを入力してください');
+  assert.equal(save(HANAKO, { name: ' ' }).error, '氏名を入力してください');
+  assert.deepEqual(master(shop), before);
+  // 入社日も残日数も決まっていない人の、ほかの項目を直せる（標準報酬月額は、未登録に戻せる）
+  assert.equal(save(HANAKO, { hireDate: '', birthDate: '', retireDate: '', standardMonthly: '', transportation: 4000, payFromMonth: '2026-12' }).success, true);
+  assert.deepEqual(master(shop), [before[0], { ...before[1], 標準報酬月額: '', 交通費: 4000 }]);
+});
+
+test('退職日: 入社日と同じ日・今日までなら、在籍のまま保存でき、在籍に戻せる', () => {
+  const shop = createShop({ now: '2026-12-10 12:00' });
+  shop.addStaff({ ...hanako, hire_date: '2026-12-10' });
+  const save = body => shop.admin('staff/update', { staffId: HANAKO, ...body });
+  assert.match(save({ retireDate: '2026-12-09' }).error, /入社日より前/);
+  assert.match(save({ status: 'inactive' }).error, /退職日を入力してください/);
+  assert.equal(save({ retireDate: '2026-12-10', status: 'inactive' }).success, true);
+  assert.equal(save({ status: 'active' }).success, true); // 最後の出勤日は今日なので、まだ打刻する
+  assert.equal(save({ status: 'inactive' }).success, true);
+  shop.now('2026-12-11 09:00');
+  assert.match(save({ status: 'active' }).error, /退職日を空にしてください/);
+  assert.equal(save({ status: 'active', retireDate: '' }).success, true);
 });
 
 test('月給の履歴: 本人の分だけを、古い順に出す', () => {
