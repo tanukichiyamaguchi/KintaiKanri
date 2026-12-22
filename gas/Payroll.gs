@@ -33,9 +33,10 @@ const STANDARD_MONTHLY_GRADES = [
   530000, 560000, 590000, 620000, 650000, 680000, 710000, 750000, 790000, 830000,
   880000, 930000, 980000, 1030000, 1090000, 1150000, 1210000, 1270000, 1330000, 1390000,
 ];
-// 厚生年金はこの範囲に収める（上限は 2027 年 9 月から段階的に上がる予定。上がったら直す）
+// 厚生年金はこの範囲に収める。上限は 2027 年 9 月分から段階的に上がる予定で、それ以降は上限を超える人を確定させない
 const PENSION_STANDARD_MIN = 88000;
 const PENSION_STANDARD_MAX = 650000;
+const PENSION_MAX_LAST_MONTH = '2027-08';
 // スタッフマスターの「標準報酬月額」「雇用保険」に書く、加入していない印
 const NOT_ENROLLED = '未加入';
 
@@ -382,7 +383,7 @@ function judgeWorkDay_(d) {
   const worked = d.workMinutes > 0;
 
   if (!d.employed) {
-    if (worked) issue('error', '入社日より前、または退職日より後に出勤の記録があります');
+    if (worked || d.clockIn || d.clockOut) issue('error', '入社日より前、または退職日より後に出勤の記録があります');
     return r;
   }
   if (d.duplicated) issue('error', '同じ日の勤怠が 2 行以上あります');
@@ -769,6 +770,9 @@ function calculatePayroll_(src, staff) {
     }
     if (!birthDate) error('生年月日が登録されていないため、介護保険料がかかるか判定できません（スタッフ管理）');
     else if (src.ym >= monthReachingAge_(birthDate, 70)) error('70 歳以上の人の社会保険料は、自動計算に対応していません');
+    if (standardMonthly > PENSION_STANDARD_MAX && src.ym > PENSION_MAX_LAST_MONTH) {
+      error('厚生年金の標準報酬月額の上限（65 万円）が 2027 年 9 月分から上がる予定のため、標準報酬月額が 65 万円を超える人の保険料は、自動計算に対応していません');
+    }
   } else if (enrolled && hired.slice(0, 7) === src.ym) {
     error('同じ月に入社・退職した人の社会保険料は、自動計算に対応していません');
   }
@@ -1306,7 +1310,7 @@ function handleSavePayrollSettings(body, session) {
     variable_hours: body.variableHours ? 'あり' : 'なし',
     proration_method: { calendar: '暦日数', hours: '所定労働時間' }[body.prorationMethod] || '',
     updated_at: new Date().toISOString(),
-    updated_by: session.name,
+    updated_by: textCell_(session.name),
   });
   return { success: true };
 }
@@ -1327,7 +1331,7 @@ function handleSaveInsuranceRates(body, session) {
     pension_rate: body.pension,
     employment_insurance_rate: body.employment,
     updated_at: new Date().toISOString(),
-    updated_by: session.name,
+    updated_by: textCell_(session.name),
   });
   return { success: true };
 }

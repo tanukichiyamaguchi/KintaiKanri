@@ -32,6 +32,12 @@ test('今日の分は、打刻の途中でも、記録がまだなくても、�
     [[], ['シフトでは出勤の日ですが、出勤の記録も申請もありません（欠勤なら、シフト表に「欠勤」と書いてください）: 11/16']]);
 });
 
+test('在籍していない日は、出勤か退勤だけの打刻でも知らせる', () => {
+  const stray = day2 => about(issuesOf({ work: { 2: day2, 3: null } }, { hire_date: '2026-11-04' }), '入社日より前');
+  const found = ['入社日より前、または退職日より後に出勤の記録があります: 11/2'];
+  assert.deepEqual([stray(WORKED), stray(['10:00', '']), stray(['', '19:00']), stray(null)], [found, found, found, []]);
+});
+
 test('承認待ちの欠勤は、まだ引かない。承認を待っていることだけを知らせる', () => {
   const { slip, issues } = november({ work: { 4: null }, applications: [['absence', 'pending']] }).payroll('2026-11');
   assert.deepEqual([slip.absenceMinutes, slip.absenceDeduction], [0, 0]);
@@ -159,6 +165,18 @@ test('標準報酬月額の一覧は 50 等級。未登録のときの仮の額�
   const undecided = november({ settings: null, tax: null });
   undecided.setStaff(ICHIRO, { standard_monthly: '' });
   assert.equal(messages(undecided.payroll('2026-11'), 'error')[0], '標準報酬月額が登録されていません（スタッフ管理）');
+});
+
+test('厚生年金の上限（標準報酬 65 万円）を超える人は、上限が上がる予定の 2027 年 9 月分からは確定できない', () => {
+  const shop = createShop({ now: '2027-10-10 12:00' });
+  shop.admin('payroll/rates/save', { effectiveMonth: '2027-04', health: 4.95, childSupport: 0.12, nursing: 0.81, pension: 9.15, employment: 0.5 });
+  const month = (ym, standard_monthly) => {
+    shop.setStaff(ICHIRO, { standard_monthly });
+    const result = shop.payroll(ym);
+    return [result.slip.pension, messages(result, 'error').filter(m => m.includes('厚生年金の標準報酬月額の上限')).length];
+  };
+  // 650,000 × 9.15% = 59,475 円
+  assert.deepEqual([month('2027-08', 680000), month('2027-09', 650000), month('2027-09', 680000)], [[59475, 0], [59475, 0], [59475, 1]]);
 });
 
 test('15 歳になるのは誕生日の前日。それより前の月は、生年月日の間違いとみなす', () => {
