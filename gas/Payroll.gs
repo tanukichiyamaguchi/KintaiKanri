@@ -715,6 +715,11 @@ function shiftIssues_(src, allDays) {
       warning('設定の「1 日の所定労働時間」より長いシフトが ' + beyondSetting + ' 日あります。シフトの時間（8 時間まで）は基本給に含むとして、所定外手当を付けていません');
     }
   }
+  const carried = allDays.filter(function (d) { return !d.inMonth && d.workMinutes > 0; });
+  if (carried.length && src.previousSettings.variableHours !== settings.variableHours) {
+    warning('変形労働時間制の「あり」「なし」が、前の月と違います。前の月から続く週（' + datesOf(carried) + ' に出勤）の残業は、この月の決まりだけで'
+      + '数えています。数え方を社会保険労務士に確認してください');
+  }
   if (planned.length && planned.every(function (d) { return d.planned.minutes < settings.dailyMinutes; })) {
     warning('シフトがすべて、設定の「1 日の所定労働時間」より短い人です。1 時間あたりの賃金はお店全体の決まりで計算しているので、'
       + '1 日の契約時間が短い人では、手当も控除も少なくなります');

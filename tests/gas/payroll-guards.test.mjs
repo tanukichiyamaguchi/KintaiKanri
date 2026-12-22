@@ -384,6 +384,28 @@ test('変形労働時間制: シフトの合計が、在籍した日数で計算
   has(issuesOf({ status: 'inactive', retire_date: '2026-11-12' }), 'warning', /変形労働時間制の上限.*月の途中の入社・退職/);
 });
 
+test('変形労働時間制の「あり」「なし」が変わった月は、前の月から続く週の数え方を確かめるように知らせる', () => {
+  // 12/1 は火曜なので、11/29（日）・30（月）が 12 月の最初の週に入る
+  const warned = (settings, { lastWeek = { 30: WORKED }, ym = '2026-12' } = {}) => {
+    const shop = createShop({ now: '2027-02-10 12:00', settings: null });
+    settings.forEach(x => assert.equal(shop.settings(x).success, true));
+    shop.shift('2026-11', { [NAME]: { 30: FULL } });
+    shop.work('2026-11', ICHIRO, lastWeek);
+    shop.shift('2026-12', { [NAME]: weekdays('2026-12', FULL) });
+    shop.work('2026-12', ICHIRO, weekdays('2026-12', WORKED));
+    shop.shift('2027-01', { [NAME]: weekdays('2027-01', FULL) });
+    return texts(shop.payroll(ym).issues, 'warning').some(m => /「あり」「なし」が、前の月と違います。前の月から続く週（11\/30 に出勤）/.test(m));
+  };
+  const [no, yes] = [{ variableHours: false }, { variableHours: true }];
+  const december = settings => ({ effectiveMonth: '2026-12', ...settings });
+  assert.equal(warned([no, december(yes)]), true);
+  assert.equal(warned([yes, december(no)]), true);
+  assert.equal(warned([yes]), false);
+  assert.equal(warned([december(yes)]), false); // 11 月分の決まりがなければ、12 月分の決まりで数える
+  assert.equal(warned([no, december(yes)], { lastWeek: {} }), false); // 前の月の日に出勤していない
+  assert.equal(warned([no, december(yes)], { ym: '2027-01' }), false); // 変わったのは 12 月
+});
+
 test('お店の決まりと合わないシフトは、手当の計算の前提を知らせる', () => {
   const warningsOf = (options, pattern) => has(november(options).payroll('2026-11').issues, 'warning', pattern);
   // 設定は 1 日 7 時間。8 時間のシフトの分は、所定外手当を付けていない
