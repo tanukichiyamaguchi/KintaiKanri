@@ -326,6 +326,12 @@ test('同じ日の同じ種類の申請は、1 件しか承認できない。シ
   assert.equal(review(wrong, 'approve').success, true);
   assert.equal(shop.payroll('2026-11').slip.lateEarlyMinutes, 45);
   assert.ok(!messages(shop.payroll('2026-11')).some(m => m.includes('2 件以上')));
+  // ほかの日・ほかの種類・ほかの人の申請は、同じ日に承認済みのものがあっても承認できる
+  const details = { reasonType: 'personal', plannedStart: '10:00', plannedEnd: '19:00', actualStart: '10:30', actualEnd: '18:30' };
+  shop.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-06-01' });
+  for (const [id, date, type] of [[ICHIRO, '2026-11-05', 'late_arrival'], [ICHIRO, '2026-11-04', 'early_leave'], [HANAKO, '2026-11-04', 'late_arrival']]) {
+    assert.deepEqual(review(shop.application(id, date, type, 'pending', details), 'approve'), { success: true }, `${id} ${date} ${type}`);
+  }
   // シートで直接、2 件とも承認にした
   const rows = shop.gas.rows('勤怠申請');
   shop.setCell('勤怠申請', rows.findIndex(r => r.ID === right) + 1, 'ステータス', '承認');

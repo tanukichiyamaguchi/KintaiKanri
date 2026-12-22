@@ -267,6 +267,37 @@ test('打刻と勤怠の保存は、関係のない見出しが変わってい�
   ]);
 });
 
+test('これまでのシートの見出しと、書いてある言葉（種別・状態など）を変えない。変えると、前の記録を読めなくなる', () => {
+  const shop = fullNovember();
+  shop.gas.evaluate('[SHEETS.PAID_LEAVE_GRANTS, SHEETS.SHIFT_REQUESTS, SHEETS.ATTENDANCE_HISTORY].forEach(getOrCreateSheet)');
+  const used = {
+    'スタッフマスター': 'スタッフID,メールアドレス,パスワードハッシュ,ソルト,氏名,月給,交通費,入社日,有給残日数,ステータス,生年月日',
+    '管理者': '管理者ID,メールアドレス,パスワードハッシュ,ソルト,氏名,作成日時',
+    '勤怠_202611': '日付,スタッフID,氏名,出勤,退勤,退勤区分,休憩分,休憩手動,実労働分,遅刻分,早退分,休日,備考,入力方法',
+    '勤怠申請': 'ID,スタッフID,スタッフ名,日付,種別,理由,理由区分,予定開始時刻,予定終了時刻,実績開始時刻,実績終了時刻,'
+      + '予定休憩(分),実績休憩(分),残業(分),ステータス,提出日時,審査日時,審査者,却下理由',
+    '月次提出': 'スタッフID,スタッフ名,対象年月,ステータス,提出日時,審査日時,審査者,備考,却下理由',
+    '有給休暇': 'ID,スタッフID,氏名,申請日,取得希望日,ステータス,承認日,備考',
+    '有給付与履歴': 'ID,スタッフID,氏名,区分,対象日,日数,付与回数,勤続期間,有効期限,処理後の残日数,記録日時,備考',
+    '希望休申請': 'ID,スタッフID,スタッフ名,対象年月,日付,ステータス,却下理由,審査日時,審査者,提出日時,備考',
+    '編集履歴': '日付,スタッフID,フィールド,旧値,新値,編集日時,編集者,編集者種別,理由',
+    '税額_202611': 'スタッフID,氏名,所得税,住民税,更新日時',
+    '歩合_202611': 'スタッフID,氏名,項目,金額,備考',
+  };
+  for (const [sheet, labels] of Object.entries(used)) {
+    assert.deepEqual(labels.split(',').filter(label => !header(shop, sheet).includes(label)), [], sheet);
+  }
+  const words = {
+    遅刻: 'late_arrival', 早退: 'early_leave', 残業: 'overtime', 欠勤: 'absence', シフト外勤務: 'extra_work', 時刻変更: 'shift_change', 休憩相違: 'break_deviation',
+    審査待ち: 'pending', 承認待ち: 'submitted', 下書き: 'draft', 承認: 'approved', 却下: 'rejected', 取消: 'cancelled',
+    打刻: 'punch', 手動入力: 'manual', 通常: 'normal', 打刻忘れ: 'forgot', スタッフ: 'staff', 管理者: 'admin',
+    在籍: 'active', 退職: 'inactive', 会社都合: 'company', 個人都合: 'personal', 確定: 'finalized', 確定取消: 'reopened',
+  };
+  for (const [word, key] of Object.entries(words)) {
+    assert.deepEqual([shop.gas.call('normalizeEnumValueFromCell_', 'status', word), shop.gas.call('localizeEnumValue_', key)], [key, word]);
+  }
+});
+
 test('状態の言葉は、日本語でも前の版の英語でも同じに読む。備考などに書いた同じ言葉は、書いたとおりに残す', () => {
   const shop = createShop();
   shop.paidLeave(ICHIRO, '2026-12-08', 'pending');

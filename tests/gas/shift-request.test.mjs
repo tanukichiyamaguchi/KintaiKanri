@@ -147,8 +147,13 @@ test('希望休: 画面を開いた後に別の端末から出した希望を、
 
   assert.equal(stale({}).success, true); // 読み込み直した画面からは、入れ替えも取り下げもできる
   assert.deepEqual([requested(shop), leaves(shop)], [[['03', '審査待ち', '']], []]);
-  assert.equal(request(shop, ['04']).success, true); // 状態を送らない古い画面では、今までどおり
-  assert.deepEqual(requested(shop).map(r => r[0]), ['04']);
+  assert.equal(request(shop, ['04', '05']).success, true); // 状態を送らない古い画面では、今までどおり
+  assert.deepEqual(requested(shop).map(r => r[0]), ['04', '05']);
+  // 審査の済んだ日は、比べる「承認待ち」に入れない
+  assert.equal(review(shop, '04', 'approved').success, true);
+  assert.equal(review(shop, '05', 'rejected').success, true);
+  assert.equal(request(shop, ['06'], { paidLeaveDates: [], seenPending: seenPending(shop) }).success, true);
+  assert.deepEqual(requested(shop).map(r => r.slice(0, 2)), [['04', '承認'], ['05', '却下'], ['06', '審査待ち']]);
 });
 
 test('希望休: 有給を読み込めなかった画面や、同じ日の二重の申請・状態が空の行があっても、送信できる', () => {
@@ -220,6 +225,16 @@ test('希望休: 却下された日が残っていても、最後に出した備
   assert.equal(remarks(), '歯医者（午後）');
   assert.equal(request(shop, ['17'], { remarks: '' }).success, true);
   assert.equal(remarks(), '');
+
+  // ほかの人・ほかの月の希望休があっても、却下された日しかない人には、そのときの備考を出す
+  const other = requestShop('2026-12-05 12:00');
+  assert.equal(other.send([10], undefined, { staffId: HANAKO, remarks: '家の用事' }).success, true);
+  assert.equal(other.review(10, 'rejected', { staffId: HANAKO, rejectionReason: '人が足りない' }).success, true);
+  const march = { staffId: HANAKO, targetYearMonth: '2027-03', offDays: [{ date: '2027-03-10', status: 'pending' }], remarks: '' };
+  assert.equal(other.send([], undefined, march).success, true);
+  assert.equal(other.send([11], undefined, { remarks: '歯医者（午後）' }).success, true);
+  const list = other.admin('shift-requests/list').data.map(r => [r.staffId, r.targetYearMonth, r.remarks]);
+  assert.deepEqual(list.sort(), [[ICHIRO, '2027-02', '歯医者（午後）'], [HANAKO, '2027-02', '家の用事'], [HANAKO, '2027-03', '']]);
 });
 
 test('希望休: 管理者がシートに「取消」と書いた日は、却下と同じに扱う（記録は残し、もう一度出したら承認待ちに戻す）', () => {

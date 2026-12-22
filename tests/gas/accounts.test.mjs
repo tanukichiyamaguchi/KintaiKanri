@@ -504,11 +504,37 @@ test('ログイン: 管理者もパスワードを確かめる。2 人目の管�
   assert.equal(shop.admin('admins', { name: '管理 次郎', email: 'Second@Example.com', password: 'second-pass' }).success, true);
   const auth = (email, password) => shop.gas.request('auth', { body: { email, password } });
   for (const [email, password] of [['admin@example.com', 'wrong'], ['admin@example.com', 'second-pass'], ['admin@example.com', 'staff-pass'], ['nobody@example.com', 'admin-pass'], ['admin@example.com', '']]) {
-    const res = auth(email, password);
-    assert.deepEqual([res.success, res.token], [false, undefined], `${email} ${password}`);
+    const error = password ? 'メールアドレスまたはパスワードが正しくありません' : 'メールアドレスとパスワードを入力してください';
+    assert.deepEqual(auth(email, password), { success: false, error }, `${email} ${password}`);
   }
   assert.equal(auth('second@example.com', 'second-pass').adminInfo.name, '管理 次郎');
   assert.equal(auth('admin@example.com', 'admin-pass').adminInfo.name, '管理 花');
+});
+
+test('ログイン: 返事には本人の情報だけを入れる。メールアドレスの空白・大文字は無視し、入力もれは案内する', () => {
+  const shop = createShop();
+  shop.setStaff(ICHIRO, { email: ' Ichiro@Example.com ' });
+  const { token, ...staff } = login(shop, 'ichiro@example.com', 'staff-pass');
+  assert.deepEqual(staff, { success: true, isAdmin: false, staffInfo: { staffId: ICHIRO, email: ' Ichiro@Example.com ', name: NAME, status: 'active' } });
+  assert.equal(shop.staff('payroll/payslip', { year: 2026, month: 11, token }).success, true);
+  const { token: adminToken, ...admin } = login(shop, ' ADMIN@example.com ', 'admin-pass');
+  assert.deepEqual(admin, { success: true, isAdmin: true, adminInfo: { adminId: adminId(shop, 'admin@example.com'), email: 'admin@example.com', name: '管理 花' } });
+  assert.equal(shop.gas.request('staff', { body: { token: adminToken } }).success, true);
+  for (const [email, password] of [['', 'staff-pass'], ['ichiro@example.com', ''], [undefined, undefined]]) {
+    assert.deepEqual(login(shop, email, password ?? null), { success: false, error: 'メールアドレスとパスワードを入力してください' });
+  }
+});
+
+test('管理者の追加: 氏名・メールアドレス・パスワードのどれかが空なら断る。氏名の前後の空白は除く', () => {
+  const shop = createShop();
+  for (const lack of ['name', 'email', 'password']) {
+    for (const value of ['', undefined]) assert.equal(addAdmin(shop, { [lack]: value }).error, '必須項目が入力されていません', lack);
+  }
+  assert.equal(shop.gas.rows(ADMINS).length, 1);
+  assert.equal(addAdmin(shop, { name: ' 管理 次郎　', email: ' Sub@example.com ' }).success, true);
+  const [, added] = shop.gas.rows(ADMINS);
+  assert.deepEqual([added['氏名'], added['メールアドレス'], added['作成日時']], ['管理 次郎', 'sub@example.com', '2026-12-10T03:01:00.000Z']);
+  assert.match(added['管理者ID'], /^A\d{6}$/);
 });
 
 test('ログインの期限: 管理者は 8 時間、スタッフは 24 時間。給与明細で確かめる', () => {
