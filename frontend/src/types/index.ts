@@ -9,9 +9,28 @@ export interface Staff {
   monthlySalary: number;
   transportation: number;
   hireDate: string;
+  retireDate: string;
   paidLeaveBalance: number;
   status: 'active' | 'inactive';
   birthDate: string;
+  // 社会保険の標準報酬月額。加入していない人は '未加入'、まだ登録していなければ ''
+  standardMonthly: number | typeof NOT_ENROLLED | '';
+  // 雇用保険。加入していない人だけ '未加入'
+  employmentEnrollment: typeof NOT_ENROLLED | '';
+  // 月給・交通費・標準報酬月額を変えたときの、変える前の額（古い順）
+  payHistory: PayHistoryEntry[];
+  // 有給の付与の記録が、入社日と合っていない（スプレッドシートで入社日を直接書き換えたとき）
+  leaveNeedsRecount?: boolean;
+}
+
+// 標準報酬月額・雇用保険の「加入していない」印（サーバーと同じ文字）
+export const NOT_ENROLLED = '未加入';
+
+export interface PayHistoryEntry {
+  untilMonth: string; // この月の分の給与まで 'YYYY-MM'
+  monthlySalary: number;
+  transportation: number;
+  standardMonthly: number | typeof NOT_ENROLLED | '';
 }
 
 export interface StaffInfo {
@@ -41,8 +60,6 @@ export type ClockType =
   | 'clock_in'
   | 'clock_out';
 
-export type ClockOutType = 'normal';
-
 export type WorkStatus = 'not_started' | 'working' | 'finished';
 
 export type AttendanceSource = 'punch' | 'manual';
@@ -50,22 +67,6 @@ export type AttendanceSource = 'punch' | 'manual';
 export interface ClockRecord {
   type: ClockType;
   time: string;
-}
-
-// ============================================================
-// Edit history (audit trail)
-// ============================================================
-
-export type EditorRole = 'staff' | 'admin';
-
-export interface ClockEditHistory {
-  editedAt: string;
-  editedBy: string;
-  editorRole: EditorRole;
-  field: string; // 'clockIn' | 'clockOut' | 'breakMinutes' | 'remarks'
-  oldValue: string | null;
-  newValue: string | null;
-  reason?: string;
 }
 
 // ============================================================
@@ -78,22 +79,16 @@ export interface AttendanceRecord {
   name: string;
   clockIn?: string;
   clockOut?: string;
-  clockOutType?: ClockOutType;
   breakMinutes: number;
   breakMinutesIsManual?: boolean;
   workMinutes: number;
-  lateMinutes: number;
-  earlyLeaveMinutes: number;
-  isHoliday: boolean;
   remarks?: string;
   source?: AttendanceSource;
-  editHistory?: ClockEditHistory[];
 }
 
 export interface TodayAttendance {
   status: WorkStatus;
   records: ClockRecord[];
-  currentRecord?: AttendanceRecord;
 }
 
 // ============================================================
@@ -212,7 +207,7 @@ export interface MonthlySubmission {
   rejectionReason?: string;
 }
 
-// 月次出勤簿の提出期限ゲート（打刻ブロック / 期限アラートの状態）
+// 前月の出勤簿の提出状況（打刻画面のお知らせに使う。打刻は止めない）
 export interface ClockGate {
   today: string;             // 'YYYY-MM-DD'
   dayOfMonth: number;
@@ -220,11 +215,8 @@ export interface ClockGate {
   prevYearMonth: string;     // 'YYYY-MM'（出勤簿の対象＝前月）
   prevStatus: SubmissionStatus;
   hasPrevAttendance: boolean;
-  deadlineDay: number;       // 7
-  blockDay: number;          // 4
   deadlineDate: string;      // 'YYYY-MM-07'
-  alertActive: boolean;      // 1〜7日かつ前月未提出 → アラート表示
-  clockBlocked: boolean;     // 4日以降かつ前月未提出 → 打刻ブロック
+  alertActive: boolean;      // 前月の出勤があるのに未提出（差戻しを含む）
   // 「年5日の有給を取りましょう」のお知らせ（打刻画面の取得 clock-gate にだけ入る。対象でなければ null）
   paidLeaveNotice?: PaidLeaveNotice | null;
 }
@@ -249,13 +241,6 @@ export interface DashboardSummary {
     pendingPaidLeave: number | null;
     pendingShiftRequests: number | null;
   };
-}
-
-export interface SubmissionGateResult {
-  canSubmit: boolean;
-  blockingReasons: string[];     // 「3/15に未申請の遅刻があります」等
-  unappliedDiffs: ShiftDiff[];   // 申請が必要なのに未申請の差異
-  pendingApplicationIds: string[]; // 承認待ち申請
 }
 
 // ============================================================
@@ -326,6 +311,10 @@ export interface PaidLeaveOverviewItem {
   ledger: PaidLeaveLedgerEntry[];  // 新しい順
   // シフト表で「有給」なのに、有給の登録（承認済み・承認待ち）が無い日（前月〜3か月先）
   shiftPaidLeaveUnregistered?: string[];
+  // シフト表から登録した有給なのに、いまのシフト表は有給ではない日
+  paidLeaveNotInShift?: string[];
+  // 付与の記録が入社日と合っていないため、自動の付与が止まっている
+  needsRecount?: boolean;
 }
 
 // 管理者による有給の登録の結果
@@ -337,66 +326,107 @@ export interface PaidLeaveRegisterResult {
 }
 
 // ============================================================
-// Salary (unchanged)
+// 給与（計算はすべてサーバーで行い、画面は結果を表示するだけ。金額は円、時間は分）
 // ============================================================
 
-export interface SalaryRecord {
-  staffId: string;
-  name: string;
+// 給与明細の金額
+export interface PayrollAmounts {
   baseSalary: number;
-  totalWorkHours: number;
-  overtimeHours: number;
-  nightHours: number;
-  holidayHours: number;
   overtimePay: number;
+  extraPay: number;
   nightPay: number;
   holidayPay: number;
-  transportation: number;
   incentive: number;
+  incentivePremium: number;
+  transportation: number;
+  absenceDeduction: number;
+  lateEarlyDeduction: number;
   grossPay: number;
-  lateDeduction: number;
-  earlyLeaveDeduction: number;
   healthInsurance: number;
+  childSupport: number;
   nursingInsurance: number;
   pension: number;
   employmentInsurance: number;
   incomeTax: number;
   residentTax: number;
+  yearEndAdjustment: number; // ＋は追加の徴収、−は還付
   totalDeduction: number;
   netPay: number;
-}
-
-export interface Incentive {
-  staffId: string;
-  name: string;
-  itemName: string;
-  amount: number;
-  remarks?: string;
-}
-
-export interface InsuranceRates {
-  effectiveDate: string;
-  healthInsuranceRate: number;
-  nursingInsuranceRate: number;
-  pensionRate: number;
-  employmentInsuranceRate: number;
-  updatedAt?: string;
-  updatedBy?: string;
-}
-
-export interface StandardRemuneration {
-  grade: number;
-  monthlyMin: number;
-  monthlyMax: number;
+  taxableAmount: number;     // 所得税を税額表で調べるときの「社会保険料等控除後の給与等の金額」
   standardMonthly: number;
+  hourlyRate: number;
 }
 
-export interface TaxManual {
+// 給与明細 1 人分。月給などの登録が足りず計算できないときは、金額が入らない
+export interface PayrollSlip extends Partial<PayrollAmounts> {
   staffId: string;
   name: string;
-  incomeTax: number;
-  residentTax: number;
-  updatedAt?: string;
+  workDays: number;
+  paidLeaveDays: number;
+  absenceDays: number;
+  workMinutes: number;
+  overtimeMinutes: number;       // 法律の時間（1 日 8 時間・週 44 時間）を超えた分
+  overtimeInPlanMinutes: number; // そのうち所定労働時間の中の分（割増の 25% だけを払う）
+  overtime60Minutes: number;     // そのうち月 60 時間を超えた分
+  extraMinutes: number;          // 所定を超え、法律の時間の中の分（割増なし）
+  nightMinutes: number;
+  legalHolidayMinutes: number;
+  lateEarlyMinutes: number;
+  incentiveDetail: string;
+  // 確定した明細だけに入る
+  payDate?: string;
+  rateMonth?: string;
+}
+
+// error があると確定できない。warning は確認してから確定できる
+export interface PayrollIssue {
+  level: 'error' | 'warning';
+  message: string;
+}
+
+export interface PayrollIncentive {
+  name: string;
+  amount: number;
+}
+
+export interface PayrollItem {
+  slip: PayrollSlip;
+  finalized: boolean;
+  issues: PayrollIssue[];
+  inputs: {
+    entered: boolean; // 所得税・住民税を入力したか
+    incomeTax: number;
+    residentTax: number;
+    yearEndAdjustment: number;
+    incentives: PayrollIncentive[];
+  };
+  days: { date: string; note: string }[]; // 残業・控除・有給などがあった日
+}
+
+export interface PayrollMonth {
+  yearMonth: string;
+  payDate: string; // 支払日の候補（翌月 25 日）
+  issues: PayrollIssue[];
+  items: PayrollItem[];
+}
+
+// 給与計算の決まり（適用開始月ごと）
+export interface PayrollSettings {
+  effectiveMonth: string;
+  annualHolidays: number;
+  dailyMinutes: number;
+  variableHours: boolean;
+  prorationMethod: 'calendar' | 'hours' | '';
+}
+
+// 保険料率（本人負担分の %。適用開始月ごと）
+export interface PayrollRates {
+  effectiveMonth: string;
+  health: number;
+  childSupport: number;
+  nursing: number;
+  pension: number;
+  employment: number;
 }
 
 // ============================================================
@@ -408,6 +438,8 @@ export interface ApiResponse<T> {
   data?: T;
   error?: string;
   message?: string;
+  // スタッフの保存で、入社日から有給を数え直した結果を確かめる必要があるとき（説明は error に入る）
+  leaveCheck?: { hireDate: string; balance: number };
 }
 
 export interface AuthResponse {
@@ -429,28 +461,5 @@ export interface BulkAttendanceRow {
   clockOut: string;
   breakMinutes: number;
   breakMinutesIsManual?: boolean;
-  workMinutes: number;
-  isHoliday: boolean;
-  overtimeMinutes: number;
-  overtimeReason: string;
   remarks: string;
-  // Display-only: attached shift / diff
-  shift?: Shift;
-  diff?: ShiftDiff;
-  applications?: Application[];
-}
-
-// ============================================================
-// Work summary
-// ============================================================
-
-export interface WorkSummary {
-  totalWorkMinutes: number;
-  overtimeMinutes: number;
-  nightMinutes: number;
-  holidayMinutes: number;
-  lateMinutes: number;
-  earlyLeaveMinutes: number;
-  workDays: number;
-  paidLeaveDays: number;
 }

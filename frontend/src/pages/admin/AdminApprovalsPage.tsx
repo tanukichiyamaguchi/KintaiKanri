@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
+  AlertCircle,
   Check,
   X,
   Undo2,
@@ -8,28 +9,29 @@ import {
   XCircle,
   AlertTriangle,
   FileText,
-  ChevronLeft,
-  ChevronRight,
 } from 'lucide-react';
-import { useAuth } from '../../contexts/AuthContext';
-import { applicationApi, submissionApi, staffApi } from '../../api';
+import { applicationApi, submissionApi, staffApi, localDateKey } from '../../api';
 import type {
+  ApiResponse,
   Application,
   ApplicationStatus,
   MonthlySubmission,
-  StaffInfo,
 } from '../../types';
+import { useAutoReload, useFetch } from '../../hooks/useFetch';
 import {
   Header,
   Loading,
   Modal,
+  MonthStepper,
   Spinner,
   ApplicationStatusBadge,
   SubmissionStatusBadge,
   ShiftDiffKindBadge,
 } from '../../components/common';
 import { refreshDashboard } from '../../api/dashboardStore';
-import { formatTimeOfDay } from '../../utils/calculations';
+import { formatLocalDateTime, formatTimeOfDay } from '../../utils/calculations';
+import { REASON_TYPE_LABEL } from '../../utils/shiftDiff';
+import { currentYearMonth, formatDayLabel, formatYearMonth } from '../../utils/yearMonth';
 
 // 小さいボタン（高さ 32px）の見た目はそのままに、押せる範囲だけを上下に広げて 44px にする
 const SMALL_BUTTON_HIT = 'relative before:absolute before:inset-x-0 before:-inset-y-1.5';
@@ -38,81 +40,46 @@ type Tab = 'applications' | 'submissions';
 type AppStatusFilter = 'all' | ApplicationStatus;
 type RangeMode = 'all' | 'month' | 'range';
 
-// 期間モードのデフォルトの from/to を初期化（過去6ヶ月分）
-function defaultRangeFrom(): string {
-  const d = new Date();
-  d.setMonth(d.getMonth() - 6);
-  d.setDate(1);
-  return formatLocalDateOnly(d);
-}
-function defaultRangeTo(): string {
-  const d = new Date();
-  return formatLocalDateOnly(d);
-}
-function formatLocalDateOnly(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${dd}`;
-}
-
 interface PendingAction {
   kind: 'approve' | 'reject';
-  target: 'application' | 'submission';
-  applicationId?: string;
-  staffId?: string;
-  staffName?: string;
-  yearMonth?: string;
-  date?: string;
+  // どちらか一方だけ
+  application?: Application;
+  submission?: MonthlySubmission;
 }
 
-const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
-
-function formatDateWithDow(dateStr: string): string {
-  const d = new Date(dateStr);
-  if (Number.isNaN(d.getTime())) return dateStr;
-  const dow = WEEKDAYS[d.getDay()];
-  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} (${dow})`;
+/** '2026-11-04' → '2026/11/4（水）' */
+function formatDateWithDow(ymd: string): string {
+  return `${ymd.slice(0, 4)}/${Number(ymd.slice(5, 7))}/${formatDayLabel(ymd)}`;
 }
 
-function formatYearMonth(ym: string): string {
-  const [y, m] = ym.split('-');
-  if (!y || !m) return ym;
-  return `${y}年${Number(m)}月`;
+/** 承認・却下すると給与の計算がどう変わるか。 */
+function payEffect(app: Application, kind: PendingAction['kind']): string {
+  const { type } = app;
+  if (type === 'late_arrival' || type === 'early_leave') {
+    if (kind === 'reject') return '却下すると、短くなった時間は給与から引かれません。';
+    if (app.details.reasonType === 'company') return '会社都合なので、給与からは引きません。';
+    if (app.details.reasonType === 'personal') return '個人都合なので、働かなかった時間分を給与から引きます。';
+    return '理由区分（会社都合・個人都合）が入っていないため、給与からは引きません。引く場合は却下して、理由区分を選んで申請し直してもらってください。';
+  }
+  if (type === 'absence') {
+    return kind === 'approve' ? '欠勤した日の分を、給与から引きます。' : '却下すると、この日の扱いが決まらないため、給与を確定できません。';
+  }
+  if (kind === 'reject' && (type === 'overtime' || type === 'extra_work')) {
+    return '却下しても、働いた時間の分の給与（残業の割増を含む）は支払われます。時刻が間違っているときに却下し、出勤簿を直してもらってください。';
+  }
+  return '';
 }
 
 export function AdminApprovalsPage() {
-  const navigate = useNavigate();
-  const { admin, isAdmin, isAuthenticated } = useAuth();
-
   const [activeTab, setActiveTab] = useState<Tab>('applications');
 
-  // Auth guard
-  useEffect(() => {
-    if (!isAuthenticated || !isAdmin) {
-      navigate('/');
-    }
-  }, [isAuthenticated, isAdmin, navigate]);
-
-  // Filters
-  const today = new Date();
-  // デフォルトは「全期間」。ユーザー要望により、月単位・期間指定での絞り込みも選べる。
+  // 絞り込み。最初は「全期間」
   const [rangeMode, setRangeMode] = useState<RangeMode>('all');
-  const [filterYear, setFilterYear] = useState(today.getFullYear());
-  const [filterMonth, setFilterMonth] = useState(today.getMonth() + 1);
-  const [rangeFrom, setRangeFrom] = useState<string>(defaultRangeFrom());
-  const [rangeTo, setRangeTo] = useState<string>(defaultRangeTo());
+  const [filterYm, setFilterYm] = useState(currentYearMonth());
+  const [rangeFrom, setRangeFrom] = useState(`${currentYearMonth(-6)}-01`);
+  const [rangeTo, setRangeTo] = useState(localDateKey);
   const [appStatusFilter, setAppStatusFilter] = useState<AppStatusFilter>('all');
   const [staffIdFilter, setStaffIdFilter] = useState<string>('');
-
-  // Data
-  const [staffList, setStaffList] = useState<StaffInfo[]>([]);
-  const [applications, setApplications] = useState<Application[]>([]);
-  const [submissions, setSubmissions] = useState<MonthlySubmission[]>([]);
-
-  const [isLoadingStaff, setIsLoadingStaff] = useState(true);
-  const [isLoadingApps, setIsLoadingApps] = useState(true);
-  const [isLoadingSubs, setIsLoadingSubs] = useState(true);
 
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -122,242 +89,87 @@ export function AdminApprovalsPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
 
-  const yearMonthStr = `${filterYear}-${String(filterMonth).padStart(2, '0')}`;
+  // スタッフの絞り込みの選択肢（取れなくても、ほかの操作はできる）
+  const staffList = useFetch(staffApi.getList);
+  const applicationList = useFetch(
+    useCallback(
+      () => applicationApi.list({
+        ...(rangeMode === 'month' ? { yearMonth: filterYm } : {}),
+        ...(appStatusFilter !== 'all' ? { status: appStatusFilter } : {}),
+        ...(staffIdFilter ? { staffId: staffIdFilter } : {}),
+      }),
+      [rangeMode, filterYm, appStatusFilter, staffIdFilter]
+    )
+  );
+  // 月次提出はダッシュボードの件数と合うよう、全部の月を取得する（期間の絞り込みは「処理済み」の一覧だけ）
+  const submissionList = useFetch(submissionApi.list);
+  // スタッフの新しい申請・提出がすぐ出るよう、30 秒ごとと画面に戻ったときに取り直す
+  useAutoReload(applicationList.reload, 30_000);
+  useAutoReload(submissionList.reload, 30_000);
 
-  const reviewedBy = admin?.adminId || '';
-
-  // Load staff list
-  useEffect(() => {
-    (async () => {
-      setIsLoadingStaff(true);
-      try {
-        const res = await staffApi.getList();
-        if (res.success && res.data) {
-          setStaffList(res.data);
-        }
-      } catch {
-        // Non-blocking
-      } finally {
-        setIsLoadingStaff(false);
-      }
-    })();
-  }, []);
-
-  // Load applications based on filters
-  // rangeMode='month' の場合のみ API レベルで yearMonth を絞る。
-  // 'all' / 'range' は全件取得して、必要なら client 側で from-to で絞る。
-  const reloadApplications = useCallback(async () => {
-    setIsLoadingApps(true);
-    try {
-      const params: Parameters<typeof applicationApi.list>[0] = {};
-      if (rangeMode === 'month') {
-        params.yearMonth = yearMonthStr;
-      }
-      if (appStatusFilter !== 'all') {
-        params.status = appStatusFilter;
-      }
-      if (staffIdFilter) {
-        params.staffId = staffIdFilter;
-      }
-      const res = await applicationApi.list(params);
-      let list = res.success && res.data ? res.data : [];
-      if (rangeMode === 'range') {
-        list = list.filter(a => a.date >= rangeFrom && a.date <= rangeTo);
-      }
-      setApplications(list);
-    } catch {
-      setApplications([]);
-    } finally {
-      setIsLoadingApps(false);
-    }
-  }, [rangeMode, yearMonthStr, appStatusFilter, staffIdFilter, rangeFrom, rangeTo]);
-
-  useEffect(() => {
-    reloadApplications();
-    // 30 秒ごとに自動再フェッチ + タブ復帰時に即時更新
-    const intervalId = setInterval(reloadApplications, 30 * 1000);
-    const onVisible = () => { if (document.visibilityState === 'visible') reloadApplications(); };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('focus', reloadApplications);
-    return () => {
-      clearInterval(intervalId);
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('focus', reloadApplications);
-    };
-  }, [reloadApplications]);
-
-  // 月次提出はダッシュボードのカウントと整合させるため、未承認は全月を対象に取得する。
-  // 月フィルタは「処理済み」一覧の絞り込みにのみ効かせる。
-  const reloadSubmissions = useCallback(async () => {
-    setIsLoadingSubs(true);
-    try {
-      const res = await submissionApi.list();
-      if (res.success && res.data) {
-        setSubmissions(res.data);
-      } else {
-        setSubmissions([]);
-      }
-    } catch {
-      setSubmissions([]);
-    } finally {
-      setIsLoadingSubs(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    reloadSubmissions();
-    // 30 秒ごとに自動再フェッチ + タブ復帰 / フォーカス時に即時更新
-    // （スタッフの新規月次提出が管理者画面にリアルタイム反映されるよう）
-    const intervalId = setInterval(reloadSubmissions, 30 * 1000);
-    const onVisible = () => { if (document.visibilityState === 'visible') reloadSubmissions(); };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('focus', reloadSubmissions);
-    return () => {
-      clearInterval(intervalId);
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('focus', reloadSubmissions);
-    };
-  }, [reloadSubmissions]);
-
-  // Month navigation
-  const goPrevMonth = () => {
-    if (filterMonth === 1) {
-      setFilterYear(y => y - 1);
-      setFilterMonth(12);
-    } else {
-      setFilterMonth(m => m - 1);
-    }
-  };
-  const goNextMonth = () => {
-    if (filterMonth === 12) {
-      setFilterYear(y => y + 1);
-      setFilterMonth(1);
-    } else {
-      setFilterMonth(m => m + 1);
-    }
-  };
-
-  // Sorted application groups
   const { pendingApps, processedApps } = useMemo(() => {
-    const sorted = [...applications].sort((a, b) => (a.date < b.date ? 1 : -1));
+    const sorted = (applicationList.data ?? [])
+      .filter(a => rangeMode !== 'range' || (a.date >= rangeFrom && a.date <= rangeTo))
+      .sort((a, b) => (a.date < b.date ? 1 : -1));
     return {
       pendingApps: sorted.filter(a => a.status === 'pending'),
       processedApps: sorted.filter(a => a.status !== 'pending'),
     };
-  }, [applications]);
+  }, [applicationList.data, rangeMode, rangeFrom, rangeTo]);
 
-  const { submittedSubs, processedSubs } = useMemo(() => {
-    const sorted = [...submissions].sort((a, b) => {
-      // 直近月優先 → スタッフ名昇順
-      if (a.yearMonth !== b.yearMonth) return a.yearMonth < b.yearMonth ? 1 : -1;
-      const an = a.staffName || '';
-      const bn = b.staffName || '';
-      return an.localeCompare(bn, 'ja');
-    });
-
-    // 期間モードに応じた処理済みフィルタ:
-    //   - all:   全件
-    //   - month: yearMonth が選択月と一致
-    //   - range: yearMonth 月の初日が from-to の範囲内
-    const passProcessed = (sub: MonthlySubmission): boolean => {
-      if (sub.status !== 'approved' && sub.status !== 'rejected') return false;
-      if (rangeMode === 'all') return true;
-      if (rangeMode === 'month') return sub.yearMonth === yearMonthStr;
-      // range
-      const monthStart = sub.yearMonth + '-01';
-      return monthStart >= rangeFrom && monthStart <= rangeTo;
-    };
-
+  const { submittedSubs, draftSubs, processedSubs } = useMemo(() => {
+    // 新しい月から。同じ月はスタッフの名前順
+    const sorted = [...(submissionList.data ?? [])].sort((a, b) =>
+      a.yearMonth === b.yearMonth ? a.staffName.localeCompare(b.staffName, 'ja') : a.yearMonth < b.yearMonth ? 1 : -1
+    );
+    const inRange = (sub: MonthlySubmission) =>
+      rangeMode === 'all'
+      || (rangeMode === 'month' && sub.yearMonth === filterYm)
+      || (rangeMode === 'range' && `${sub.yearMonth}-01` >= rangeFrom && `${sub.yearMonth}-01` <= rangeTo);
     return {
-      // 未承認は常に全期間表示（ダッシュボードのカウントと一致させる）
+      // 確認待ちと未提出は、期間の絞り込みに関係なくすべて出す
       submittedSubs: sorted.filter(s => s.status === 'submitted'),
-      processedSubs: sorted.filter(passProcessed),
+      draftSubs: sorted.filter(s => s.status === 'draft'),
+      processedSubs: sorted.filter(s => (s.status === 'approved' || s.status === 'rejected') && inRange(s)),
     };
-  }, [submissions, rangeMode, yearMonthStr, rangeFrom, rangeTo]);
+  }, [submissionList.data, rangeMode, filterYm, rangeFrom, rangeTo]);
 
-  // Action handlers
-  const openApprove = (action: PendingAction) => {
-    setPendingAction(action);
-    setRejectionReason('');
-    setActionError(null);
-  };
-
-  const openReject = (action: PendingAction) => {
+  const openAction = (action: PendingAction) => {
     setPendingAction(action);
     setRejectionReason('');
     setActionError(null);
   };
 
   const closeModal = () => {
-    if (isProcessing) return;
-    setPendingAction(null);
-    setRejectionReason('');
-    setActionError(null);
+    if (!isProcessing) setPendingAction(null);
   };
 
   const handleConfirm = async () => {
     if (!pendingAction) return;
+    const { kind, application, submission } = pendingAction;
+    const reason = rejectionReason.trim();
     setActionError(null);
     setIsProcessing(true);
-    try {
-      if (pendingAction.target === 'application') {
-        const id = pendingAction.applicationId;
-        if (!id) throw new Error('申請IDが不正です');
-        if (pendingAction.kind === 'approve') {
-          const res = await applicationApi.approve(id, reviewedBy);
-          if (!res.success) {
-            setActionError(res.error || '承認に失敗しました');
-            return;
-          }
-          setMessage({ type: 'success', text: '申請を承認しました' });
-        } else {
-          if (!rejectionReason.trim()) {
-            setActionError('却下理由を入力してください');
-            return;
-          }
-          const res = await applicationApi.reject(id, reviewedBy, rejectionReason.trim());
-          if (!res.success) {
-            setActionError(res.error || '却下に失敗しました');
-            return;
-          }
-          setMessage({ type: 'success', text: '申請を却下しました' });
-        }
-        // 下のタブの「承認」の件数（バッジ）もすぐに更新する
-        refreshDashboard(true);
-        await reloadApplications();
-      } else {
-        const sId = pendingAction.staffId;
-        const ym = pendingAction.yearMonth;
-        if (!sId || !ym) throw new Error('対象が不正です');
-        if (pendingAction.kind === 'approve') {
-          const res = await submissionApi.approve(sId, ym, reviewedBy);
-          if (!res.success) {
-            setActionError(res.error || '確定に失敗しました');
-            return;
-          }
-          setMessage({ type: 'success', text: '月次提出を確定しました' });
-        } else {
-          if (!rejectionReason.trim()) {
-            setActionError('差戻し理由を入力してください');
-            return;
-          }
-          const res = await submissionApi.reject(sId, ym, reviewedBy, rejectionReason.trim());
-          if (!res.success) {
-            setActionError(res.error || '差戻しに失敗しました');
-            return;
-          }
-          setMessage({ type: 'success', text: '月次提出を差し戻しました' });
-        }
-        refreshDashboard(true);
-        await reloadSubmissions();
-      }
-      setPendingAction(null);
-      setRejectionReason('');
-    } catch (e) {
-      setActionError(e instanceof Error ? e.message : '処理に失敗しました');
-    } finally {
-      setIsProcessing(false);
+    let res: ApiResponse<void>;
+    let done: string;
+    if (application) {
+      res = kind === 'approve' ? await applicationApi.approve(application.id) : await applicationApi.reject(application.id, reason);
+      done = kind === 'approve' ? '申請を承認しました' : '申請を却下しました';
+    } else {
+      const { staffId, yearMonth } = submission!;
+      res = kind === 'approve' ? await submissionApi.approve(staffId, yearMonth) : await submissionApi.reject(staffId, yearMonth, reason);
+      done = kind === 'approve' ? '月次提出を確定しました' : '月次提出を差し戻しました';
     }
+    if (res.success) {
+      setMessage({ type: 'success', text: done });
+      // 下のタブの「承認」の件数（バッジ）もすぐに更新する
+      refreshDashboard(true);
+      (application ? applicationList : submissionList).reload();
+      setPendingAction(null);
+    } else {
+      setActionError(res.error || '処理に失敗しました');
+    }
+    setIsProcessing(false);
   };
 
   // Auto-clear flash message
@@ -368,9 +180,7 @@ export function AdminApprovalsPage() {
   }, [message]);
 
   // ===== UI =====
-  const renderApplicationCard = (app: Application) => {
-    const isPending = app.status === 'pending';
-    return (
+  const renderApplicationCard = (app: Application) => (
       <div
         key={app.id}
         className="list-row flex-col items-stretch gap-3 py-3.5 sm:flex-row sm:items-start sm:gap-4"
@@ -383,6 +193,9 @@ export function AdminApprovalsPage() {
                 {formatDateWithDow(app.date)}
               </span>
               <ShiftDiffKindBadge kind={app.type} />
+              {app.details.reasonType && (
+                <span className="pill pill-neutral">{REASON_TYPE_LABEL[app.details.reasonType]}</span>
+              )}
               <ApplicationStatusBadge status={app.status} />
             </div>
           </div>
@@ -396,6 +209,7 @@ export function AdminApprovalsPage() {
 
           {(app.details.plannedStart ||
             app.details.actualStart ||
+            app.details.actualEnd ||
             app.details.overtimeMinutes !== undefined ||
             app.details.plannedBreak !== undefined ||
             app.details.actualBreak !== undefined) && (
@@ -408,11 +222,11 @@ export function AdminApprovalsPage() {
                   </dd>
                 </div>
               )}
-              {app.details.actualStart && app.details.actualEnd && (
+              {(app.details.actualStart || app.details.actualEnd) && (
                 <div>
                   <dt className="t-caption text-label-2">実績</dt>
                   <dd className="t-subhead tabular">
-                    {formatTimeOfDay(app.details.actualStart)} - {formatTimeOfDay(app.details.actualEnd)}
+                    {formatTimeOfDay(app.details.actualStart) || '--:--'} - {formatTimeOfDay(app.details.actualEnd) || '--:--'}
                   </dd>
                 </div>
               )}
@@ -450,57 +264,38 @@ export function AdminApprovalsPage() {
 
           {app.reviewedAt && (
             <p className="t-caption text-label-2 tabular">
-              処理日時: {new Date(app.reviewedAt).toLocaleString('ja-JP')}
+              処理日時: {formatLocalDateTime(app.reviewedAt)}
             </p>
           )}
         </div>
 
-        {isPending && (
-          <div className="flex justify-end gap-2 sm:shrink-0">
+        {/* 処理した後も、給与を確定するまでは判断を変えられる */}
+        <div className="flex justify-end gap-2 sm:shrink-0">
+          {app.status !== 'approved' && (
             <button
               type="button"
-              onClick={() =>
-                openApprove({
-                  kind: 'approve',
-                  target: 'application',
-                  applicationId: app.id,
-                  staffName: app.staffName,
-                  date: app.date,
-                })
-              }
-              className={`btn btn-sm btn-filled ${SMALL_BUTTON_HIT}`}
+              onClick={() => openAction({ kind: 'approve', application: app })}
+              className={`btn btn-sm ${app.status === 'pending' ? 'btn-filled' : 'btn-gray'} ${SMALL_BUTTON_HIT}`}
             >
               <Check aria-hidden="true" />
-              承認
+              {app.status === 'pending' ? '承認' : '承認に変更'}
             </button>
+          )}
+          {app.status !== 'rejected' && (
             <button
               type="button"
-              onClick={() =>
-                openReject({
-                  kind: 'reject',
-                  target: 'application',
-                  applicationId: app.id,
-                  staffName: app.staffName,
-                  date: app.date,
-                })
-              }
-              className={`btn btn-sm btn-danger-tinted ${SMALL_BUTTON_HIT}`}
+              onClick={() => openAction({ kind: 'reject', application: app })}
+              className={`btn btn-sm ${app.status === 'pending' ? 'btn-danger-tinted' : 'btn-gray'} ${SMALL_BUTTON_HIT}`}
             >
               <X aria-hidden="true" />
-              却下
+              {app.status === 'pending' ? '却下' : '却下に変更'}
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
-    );
-  };
+  );
 
-  const renderSubmissionCard = (sub: MonthlySubmission) => {
-    const isSubmitted = sub.status === 'submitted';
-    const [yStr, mStr] = sub.yearMonth.split('-');
-    const y = Number(yStr);
-    const m = Number(mStr);
-    return (
+  const renderSubmissionCard = (sub: MonthlySubmission) => (
       <div
         key={`${sub.staffId}-${sub.yearMonth}`}
         className="list-row flex-col items-stretch gap-3 py-3.5 sm:flex-row sm:items-center sm:gap-4"
@@ -535,67 +330,75 @@ export function AdminApprovalsPage() {
 
           <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 t-caption text-label-2 tabular">
             {sub.submittedAt && (
-              <span>提出: {new Date(sub.submittedAt).toLocaleString('ja-JP')}</span>
+              <span>提出: {formatLocalDateTime(sub.submittedAt)}</span>
             )}
             {sub.reviewedAt && (
-              <span>処理: {new Date(sub.reviewedAt).toLocaleString('ja-JP')}</span>
+              <span>処理: {formatLocalDateTime(sub.reviewedAt)}</span>
             )}
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 sm:shrink-0 sm:flex-nowrap">
           <Link
-            to={`/admin/attendance/edit?staffId=${sub.staffId}&year=${y}&month=${m}`}
+            to={`/admin/attendance/edit?staffId=${sub.staffId}&ym=${sub.yearMonth}`}
             className={`btn btn-sm btn-gray ${SMALL_BUTTON_HIT}`}
           >
             <FileText aria-hidden="true" />
             出勤簿を確認
           </Link>
 
-          {isSubmitted && (
-            <div className="ml-auto flex gap-2">
+          <div className="ml-auto flex gap-2 empty:hidden">
+            {sub.status === 'submitted' && (
               <button
                 type="button"
-                onClick={() =>
-                  openApprove({
-                    kind: 'approve',
-                    target: 'submission',
-                    staffId: sub.staffId,
-                    staffName: sub.staffName,
-                    yearMonth: sub.yearMonth,
-                  })
-                }
+                onClick={() => openAction({ kind: 'approve', submission: sub })}
                 className={`btn btn-sm btn-filled ${SMALL_BUTTON_HIT}`}
               >
                 <Check aria-hidden="true" />
                 確定
               </button>
+            )}
+            {(sub.status === 'submitted' || sub.status === 'approved') && (
               <button
                 type="button"
-                onClick={() =>
-                  openReject({
-                    kind: 'reject',
-                    target: 'submission',
-                    staffId: sub.staffId,
-                    staffName: sub.staffName,
-                    yearMonth: sub.yearMonth,
-                  })
-                }
+                onClick={() => openAction({ kind: 'reject', submission: sub })}
                 className={`btn btn-sm btn-danger-tinted ${SMALL_BUTTON_HIT}`}
               >
                 <Undo2 aria-hidden="true" />
                 差戻し
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </div>
-    );
-  };
+  );
 
-  const isModalOpen = pendingAction !== null;
+  /** 1 つの区分の一覧。取得できていない間は「ありません」と出さない。 */
+  const renderList = <T,>(list: { data?: T[]; error?: string }, items: T[], card: (item: T) => React.ReactNode, emptyText: string) => (
+    <div className="list-group">
+      {items.length > 0 ? (
+        items.map(card)
+      ) : (
+        <div className="list-row justify-center py-6 text-center">
+          {list.data ? <p className="t-subhead text-label-2">{emptyText}</p> : list.error ? '-' : <Loading />}
+        </div>
+      )}
+    </div>
+  );
+  const listError = (activeTab === 'applications' ? applicationList : submissionList).error;
+
   const modalIsApprove = pendingAction?.kind === 'approve';
-  const modalIsApplication = pendingAction?.target === 'application';
+  const modalIsApplication = !!pendingAction?.application;
+  const modalTarget = pendingAction?.application ?? pendingAction?.submission;
+  const modalNote = pendingAction?.application
+    ? [
+        modalIsApprove ? 'この申請を承認します。' : '却下の理由は、スタッフの画面に表示されます。',
+        payEffect(pendingAction.application, pendingAction.kind),
+        '給与を確定するまでは、後から変更できます。',
+      ].join('')
+    : modalIsApprove
+      ? 'この月次提出を確定します。確定した後は、スタッフは編集できません。間違いがあれば、給与を確定する前なら差し戻せます。'
+      : '差戻しの理由は、スタッフの画面に表示されます。直してほしい内容を書いてください。';
 
   const modalTitle = modalIsApprove
     ? modalIsApplication
@@ -624,6 +427,13 @@ export function AdminApprovalsPage() {
               <AlertTriangle aria-hidden="true" />
             )}
             <p className="font-medium break-words">{message.text}</p>
+          </div>
+        )}
+
+        {listError && (
+          <div className="callout callout-danger mt-2 mb-3" role="alert">
+            <AlertCircle aria-hidden="true" />
+            <p className="font-medium break-words">最新の内容を取得できませんでした。{listError}</p>
           </div>
         )}
 
@@ -697,27 +507,7 @@ export function AdminApprovalsPage() {
             {rangeMode === 'month' && (
               <div>
                 <p className="label">対象月</p>
-                <div className="flex items-center rounded-[10px] bg-fill">
-                  <button
-                    type="button"
-                    onClick={goPrevMonth}
-                    className="grid h-11 w-11 flex-shrink-0 place-items-center text-tint active:opacity-60"
-                    aria-label="前月へ"
-                  >
-                    <ChevronLeft className="h-5 w-5" strokeWidth={2.5} aria-hidden="true" />
-                  </button>
-                  <p className="flex-1 text-center t-body font-semibold tabular">
-                    {filterYear}年{filterMonth}月
-                  </p>
-                  <button
-                    type="button"
-                    onClick={goNextMonth}
-                    className="grid h-11 w-11 flex-shrink-0 place-items-center text-tint active:opacity-60"
-                    aria-label="翌月へ"
-                  >
-                    <ChevronRight className="h-5 w-5" strokeWidth={2.5} aria-hidden="true" />
-                  </button>
-                </div>
+                <MonthStepper value={filterYm} onChange={setFilterYm} />
               </div>
             )}
 
@@ -800,10 +590,9 @@ export function AdminApprovalsPage() {
                   value={staffIdFilter}
                   onChange={e => setStaffIdFilter(e.target.value)}
                   className="input"
-                  disabled={isLoadingStaff}
                 >
                   <option value="">全員</option>
-                  {staffList.map(s => (
+                  {staffList.data?.map(s => (
                     <option key={s.staffId} value={s.staffId}>
                       {s.name}
                     </option>
@@ -822,20 +611,7 @@ export function AdminApprovalsPage() {
                 承認待ち
                 <span className="tabular">{pendingApps.length}件</span>
               </h2>
-              <div className="list-group">
-                {isLoadingApps ? (
-                  <div className="list-row justify-center py-6">
-                    <Loading />
-                  </div>
-                ) : pendingApps.length === 0 ? (
-                  <div className="list-row flex-col gap-2 py-8 text-center">
-                    <CheckCircle2 className="h-9 w-9 text-label-4" aria-hidden="true" />
-                    <p className="t-subhead text-label-2">承認待ちの申請はありません</p>
-                  </div>
-                ) : (
-                  pendingApps.map(renderApplicationCard)
-                )}
-              </div>
+              {renderList(applicationList, pendingApps, renderApplicationCard, '承認待ちの申請はありません')}
             </section>
 
             <section className="section">
@@ -843,19 +619,7 @@ export function AdminApprovalsPage() {
                 処理済み
                 <span className="tabular">{processedApps.length}件</span>
               </h2>
-              <div className="list-group">
-                {isLoadingApps ? (
-                  <div className="list-row justify-center py-6">
-                    <Loading />
-                  </div>
-                ) : processedApps.length === 0 ? (
-                  <div className="list-row justify-center py-6 text-center">
-                    <p className="t-subhead text-label-2">処理済みの申請はありません</p>
-                  </div>
-                ) : (
-                  processedApps.map(renderApplicationCard)
-                )}
-              </div>
+              {renderList(applicationList, processedApps, renderApplicationCard, '処理済みの申請はありません')}
             </section>
           </>
         )}
@@ -868,83 +632,53 @@ export function AdminApprovalsPage() {
                 <span>確認待ち（全期間）</span>
                 <span className="flex-shrink-0 tabular">{submittedSubs.length}件</span>
               </h2>
-              <div className="list-group">
-                {isLoadingSubs ? (
-                  <div className="list-row justify-center py-6">
-                    <Loading />
-                  </div>
-                ) : submittedSubs.length === 0 ? (
-                  <div className="list-row flex-col gap-2 py-8 text-center">
-                    <CheckCircle2 className="h-9 w-9 text-label-4" aria-hidden="true" />
-                    <p className="t-subhead text-label-2">確認待ちの月次提出はありません</p>
-                  </div>
-                ) : (
-                  submittedSubs.map(renderSubmissionCard)
-                )}
-              </div>
+              {renderList(submissionList, submittedSubs, renderSubmissionCard, '確認待ちの月次提出はありません')}
+            </section>
+
+            <section className="section">
+              <h2 className="section-header">
+                <span>未提出（直近3か月で勤務した方）</span>
+                <span className="flex-shrink-0 tabular">{draftSubs.length}件</span>
+              </h2>
+              {renderList(submissionList, draftSubs, renderSubmissionCard, '未提出の方はいません')}
             </section>
 
             <section className="section">
               <h2 className="section-header">
                 <span className="min-w-0 tabular">
-                  処理済み（{rangeMode === 'all' ? '全期間' : rangeMode === 'month' ? formatYearMonth(yearMonthStr) : `${rangeFrom} 〜 ${rangeTo}`}）
+                  処理済み（{rangeMode === 'all' ? '全期間' : rangeMode === 'month' ? formatYearMonth(filterYm) : `${rangeFrom} 〜 ${rangeTo}`}）
                 </span>
                 <span className="flex-shrink-0 tabular">{processedSubs.length}件</span>
               </h2>
-              <div className="list-group">
-                {isLoadingSubs ? (
-                  <div className="list-row justify-center py-6">
-                    <Loading />
-                  </div>
-                ) : processedSubs.length === 0 ? (
-                  <div className="list-row justify-center py-6 text-center">
-                    <p className="t-subhead text-label-2">処理済みの月次提出はありません</p>
-                  </div>
-                ) : (
-                  processedSubs.map(renderSubmissionCard)
-                )}
-              </div>
+              {renderList(submissionList, processedSubs, renderSubmissionCard, '処理済みの月次提出はありません')}
             </section>
           </>
         )}
       </main>
 
       {/* Confirmation / Rejection Modal */}
-      <Modal isOpen={isModalOpen} onClose={closeModal} title={modalTitle} size="md">
-        {pendingAction && (
+      <Modal isOpen={!!pendingAction} onClose={closeModal} title={modalTitle} size="md">
+        {pendingAction && modalTarget && (
           <div className="space-y-4 pt-1">
             <div className="tile">
-              <p className="t-headline break-words">{pendingAction.staffName || '-'}</p>
-              {pendingAction.target === 'application' && pendingAction.date && (
-                <p className="mt-0.5 t-footnote text-label-2 tabular">
-                  対象日: {formatDateWithDow(pendingAction.date)}
-                </p>
-              )}
-              {pendingAction.target === 'submission' && pendingAction.yearMonth && (
-                <p className="mt-0.5 t-footnote text-label-2 tabular">
-                  対象月: {formatYearMonth(pendingAction.yearMonth)}
-                </p>
-              )}
+              <p className="t-headline break-words">{modalTarget.staffName}</p>
+              <p className="mt-0.5 t-footnote text-label-2 tabular">
+                {pendingAction.application
+                  ? `対象日: ${formatDateWithDow(pendingAction.application.date)}`
+                  : `対象月: ${formatYearMonth(pendingAction.submission!.yearMonth)}`}
+              </p>
             </div>
 
             {modalIsApprove ? (
               <div className="callout callout-success">
                 <CheckCircle2 aria-hidden="true" />
-                <p>
-                  {modalIsApplication
-                    ? 'この申請を承認します。承認後は取り消せません。'
-                    : 'この月次提出を確定します。確定後はスタッフが編集できなくなります。'}
-                </p>
+                <p>{modalNote}</p>
               </div>
             ) : (
               <>
                 <div className="callout callout-danger">
                   <AlertTriangle aria-hidden="true" />
-                  <p>
-                    {modalIsApplication
-                      ? '却下理由はスタッフに通知されます。具体的に記載してください。'
-                      : '差戻し理由はスタッフに通知されます。修正してほしい内容を記載してください。'}
-                  </p>
+                  <p>{modalNote}</p>
                 </div>
                 <label className="block">
                   <span className="label">

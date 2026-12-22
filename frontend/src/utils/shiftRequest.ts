@@ -1,4 +1,6 @@
 import type { ShiftRequestOffDay } from '../types';
+import { toJapanTime } from './calculations';
+import { currentYearMonth } from './yearMonth';
 
 /**
  * 希望シフト申請の提出期限を返す。
@@ -23,37 +25,18 @@ export function shiftRequestDeadline(targetYearMonth: string): string {
 }
 
 /**
- * 今日 (`today`) を YYYY-MM-DD 文字列で返す（ローカルタイムゾーン）。
- */
-export function todayLocalString(today: Date = new Date()): string {
-  const y = today.getFullYear();
-  const m = String(today.getMonth() + 1).padStart(2, '0');
-  const d = String(today.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-/**
  * 今日が `targetYearMonth` の希望シフト提出期限以前か（=まだ提出可か）。
  */
-export function isShiftRequestOpen(targetYearMonth: string, today: Date = new Date()): boolean {
+export function isShiftRequestOpen(targetYearMonth: string): boolean {
   const deadline = shiftRequestDeadline(targetYearMonth);
-  if (!deadline) return false;
-  return todayLocalString(today) <= deadline;
+  return !!deadline && toJapanTime().slice(0, 10) <= deadline;
 }
 
 /**
  * 「現時点で提出可能な対象月」のリストを返す（先12ヶ月分のうち期限内のもの）。
  */
-export function availableTargetYearMonths(today: Date = new Date()): string[] {
-  const result: string[] = [];
-  for (let i = 0; i < 12; i++) {
-    const d = new Date(today.getFullYear(), today.getMonth() + i, 1);
-    const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-    if (isShiftRequestOpen(ym, today)) {
-      result.push(ym);
-    }
-  }
-  return result;
+export function availableTargetYearMonths(): string[] {
+  return Array.from({ length: 12 }, (_, i) => currentYearMonth(i)).filter(ym => isShiftRequestOpen(ym));
 }
 
 /**

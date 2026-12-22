@@ -1,3 +1,5 @@
+import { toJapanTime } from '../utils/calculations';
+
 /**
  * 画面データの一時保存（前回の表示内容を、次に開いたときすぐ出すためのキャッシュ）。
  *
@@ -113,6 +115,7 @@ export function invalidateForMutation(action: string): void {
     'shift-requests': ['shift-requests:', 'approvals:', 'dashboard:', 'mypage:'],
     staff: ['staff:', 'dashboard:', 'attendance:'],
     admins: ['staff:'],
+    payroll: [],
     // 読み取り専用の扱いだが POST で呼ぶもの（ログイン等）は消さない
     auth: [],
     'admin-auth': [],
@@ -126,7 +129,7 @@ export function invalidateForMutation(action: string): void {
   if (prefixes.length > 0) invalidateCache(prefixes);
 }
 
-/** 今日の日付（端末のローカル時刻）を YYYY-MM-DD で返す。キャッシュのキーに使う。 */
-export function localDateKey(d: Date = new Date()): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+/** 今日の日付（日本時間）を YYYY-MM-DD で返す。 */
+export function localDateKey(): string {
+  return toJapanTime().slice(0, 10);
 }

@@ -13,7 +13,7 @@ export function ApplicationStatusBadge({ status }: { status: ApplicationStatus }
 
 export function SubmissionStatusBadge({ status }: { status: SubmissionStatus }) {
   const map: Record<SubmissionStatus, { text: string; class: string }> = {
-    draft: { text: '下書き', class: 'pill-neutral' },
+    draft: { text: '未提出', class: 'pill-neutral' },
     submitted: { text: '提出済み', class: 'pill-info' },
     approved: { text: '確定', class: 'pill-success' },
     rejected: { text: '差戻し', class: 'pill-danger' },

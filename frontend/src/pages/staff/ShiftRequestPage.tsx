@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
@@ -10,7 +10,7 @@ import {
 import { useAuth } from '../../contexts/AuthContext';
 import { shiftRequestApi, paidLeaveApi } from '../../api';
 import type { ShiftRequest, ShiftRequestOffDay } from '../../types';
-import { Header, Loading, Spinner } from '../../components/common';
+import { FetchError, Header, Loading, Spinner } from '../../components/common';
 import {
   shiftRequestDeadline,
   isShiftRequestOpen,
@@ -18,6 +18,8 @@ import {
   daysInTargetMonth,
   pendingOffDateSet,
 } from '../../utils/shiftRequest';
+import { formatLocalDateTime } from '../../utils/calculations';
+import { dayOfWeek, formatDayLabel } from '../../utils/yearMonth';
 import { paidLeaveMonthState, type PaidLeaveMonthState } from '../../utils/paidLeave';
 
 const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
@@ -30,15 +32,14 @@ function formatTargetMonthLabel(ym: string): string {
 }
 
 function formatJpDate(date: string): string {
-  const d = new Date(date);
-  return `${d.getMonth() + 1}/${d.getDate()}（${WEEKDAYS[d.getDay()]}）`;
+  return `${Number(date.slice(5, 7))}/${formatDayLabel(date)}`;
 }
 
 export function ShiftRequestPage() {
   const navigate = useNavigate();
   const { staff, isAuthenticated } = useAuth();
 
-  const targets = useMemo(() => availableTargetYearMonths(new Date()), []);
+  const targets = useMemo(() => availableTargetYearMonths(), []);
   const [targetYearMonth, setTargetYearMonth] = useState<string>(targets[0] || '');
   const [existing, setExisting] = useState<ShiftRequest | null>(null);
   // スタッフが現在チェックを入れている希望休の日付セット (pending のみ編集可)
@@ -50,10 +51,13 @@ export function ShiftRequestPage() {
   const [mode, setMode] = useState<Mode>('off');
   const [remarks, setRemarks] = useState('');
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  // 月を続けて切り替えたときに、前の月の内容で上書きしないよう、最後の読み込みだけを使う
+  const loadCount = useRef(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const isOpen = !!targetYearMonth && isShiftRequestOpen(targetYearMonth, new Date());
+  const isOpen = !!targetYearMonth && isShiftRequestOpen(targetYearMonth);
   const deadline = targetYearMonth ? shiftRequestDeadline(targetYearMonth) : '';
 
   useEffect(() => {
@@ -87,33 +91,33 @@ export function ShiftRequestPage() {
 
   const loadForMonth = useCallback(async () => {
     if (!staff || !targetYearMonth) return;
+    const turn = ++loadCount.current;
     setIsLoading(true);
-    try {
-      const [res, paidRes] = await Promise.all([
-        shiftRequestApi.list({ staffId: staff.staffId, targetYearMonth }),
-        paidLeaveApi.getBalance(staff.staffId),
-      ]);
-      const found = res.success && res.data && res.data.length > 0 ? res.data[0] : null;
-      const offSet = pendingOffDateSet(found?.offDays);
-      if (paidRes.success && paidRes.data) {
-        const state = paidLeaveMonthState(paidRes.data.balance, paidRes.data.history || [], targetYearMonth);
-        setPaidState(state);
-        setSelectedPaid(new Set(state.pendingDates));
-        // 同じ日が希望休と有給の両方になっている場合は有給を優先（サーバーと同じ扱い）
-        state.pendingDates.forEach(d => offSet.delete(d));
-      } else {
-        setPaidState(null);
-        setSelectedPaid(new Set());
-        setMode('off');
-      }
-      setExisting(found);
-      setSelectedDates(offSet);
-      setRemarks(found?.remarks || '');
-    } catch {
-      setMessage({ type: 'error', text: '希望シフトの読込に失敗しました' });
-    } finally {
-      setIsLoading(false);
+    const [res, paidRes] = await Promise.all([
+      shiftRequestApi.list({ staffId: staff.staffId, targetYearMonth }),
+      paidLeaveApi.getBalance(staff.staffId),
+    ]);
+    if (turn !== loadCount.current) return;
+    setIsLoading(false);
+    // 読み込めていないまま送ると、前に出した希望休が消えてしまうため、送れないようにする
+    setLoadError(res.success ? '' : res.error || '前に出した希望休を読み込めませんでした');
+    if (!res.success) return;
+    const found = res.data?.[0] ?? null;
+    const offSet = pendingOffDateSet(found?.offDays);
+    if (paidRes.success && paidRes.data) {
+      const state = paidLeaveMonthState(paidRes.data.balance, paidRes.data.history || [], targetYearMonth);
+      setPaidState(state);
+      setSelectedPaid(new Set(state.pendingDates));
+      // 同じ日が希望休と有給の両方になっている場合は有給を優先（サーバーと同じ扱い）
+      state.pendingDates.forEach(d => offSet.delete(d));
+    } else {
+      setPaidState(null);
+      setSelectedPaid(new Set());
+      setMode('off');
     }
+    setExisting(found);
+    setSelectedDates(offSet);
+    setRemarks(found?.remarks || '');
   }, [staff, targetYearMonth]);
 
   useEffect(() => { loadForMonth(); }, [loadForMonth]);
@@ -276,7 +280,7 @@ export function ShiftRequestPage() {
             </dl>
             {existing && (
               <p className="t-footnote tabular text-label-2 mt-3">
-                前回提出: {new Date(existing.submittedAt).toLocaleString('ja-JP')}
+                前回提出: {formatLocalDateTime(existing.submittedAt)}
               </p>
             )}
           </div>
@@ -327,6 +331,8 @@ export function ShiftRequestPage() {
         {/* カレンダー型 多選択 */}
         {isLoading ? (
           <div className="card mt-4 py-8"><Loading message="読み込み中..." /></div>
+        ) : loadError ? (
+          <FetchError error={loadError} onRetry={loadForMonth} className="mt-4" />
         ) : (
           <div className="card mt-4 !px-2 !py-3 sm:!p-4">
             {/* 種類の切り替え */}
@@ -379,16 +385,10 @@ export function ShiftRequestPage() {
 
             {/* 月初の前パディング */}
             <div className="grid grid-cols-7 gap-1 sm:gap-2">
-              {(() => {
-                const firstDow = days.length > 0 ? new Date(days[0]).getDay() : 0;
-                return Array.from({ length: firstDow }).map((_, i) => (
-                  <div key={`pad-${i}`} />
-                ));
-              })()}
+              {days.length > 0 && Array.from({ length: dayOfWeek(days[0]) }, (_, i) => <div key={`pad-${i}`} />)}
               {days.map(date => {
-                const d = new Date(date);
-                const day = d.getDate();
-                const dow = d.getDay();
+                const day = Number(date.slice(8));
+                const dow = dayOfWeek(date);
                 const isApprovedOff = lockedDayMap.get(date)?.status === 'approved';
                 const isApprovedPaid = !isApprovedOff && paidApproved.has(date);
                 const isOff = selectedDates.has(date);
@@ -474,7 +474,7 @@ export function ShiftRequestPage() {
           <button
             type="button"
             onClick={handleSubmit}
-            disabled={!isOpen || isSubmitting || isLoading}
+            disabled={!isOpen || isSubmitting || isLoading || !!loadError}
             className="btn btn-filled btn-lg btn-block"
           >
             {isSubmitting ? <Spinner size={18} className="!text-current" /> : <Send aria-hidden="true" />}

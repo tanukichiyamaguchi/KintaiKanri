@@ -1,13 +1,22 @@
-import { createContext, useContext, useState, useCallback, type ReactNode } from 'react';
-import type { StaffInfo, AdminInfo } from '../types';
-import { authApi, clearCache } from '../api';
+import { createContext, useContext, useCallback, useEffect, useSyncExternalStore, type ReactNode } from 'react';
+import type { StaffInfo, AdminInfo, AuthResponse, ApiResponse } from '../types';
+import { authApi } from '../api';
+import {
+  checkSessionExpiry,
+  endSession,
+  getSession,
+  isSessionExpired,
+  startSession,
+  subscribeSession,
+} from '../api/session';
 
 interface AuthContextType {
   isAuthenticated: boolean;
   isAdmin: boolean;
   staff: StaffInfo | null;
   admin: AdminInfo | null;
-  token: string | null;
+  /** 有効期限が切れて自動でログアウトした（ログイン画面で理由を知らせる） */
+  sessionExpired: boolean;
   login: (email: string, password: string) => Promise<{ success: boolean; error?: string; isAdmin?: boolean }>;
   register: (params: {
     name: string;
@@ -20,134 +29,71 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-const STORAGE_KEY = 'kintai_auth';
+const HOUR_MS = 60 * 60 * 1000;
 
-interface StoredAuth {
-  isAdmin: boolean;
-  staff: StaffInfo | null;
-  admin: AdminInfo | null;
-  token: string;
-  expiry: number;
-}
-
-function restoreSession(): StoredAuth | null {
-  const stored = localStorage.getItem(STORAGE_KEY);
-  if (!stored) return null;
-  try {
-    const auth: StoredAuth = JSON.parse(stored);
-    if (auth.expiry > Date.now()) {
-      return auth;
-    }
-    localStorage.removeItem(STORAGE_KEY);
-    clearCache(); // ログイン期限切れ: 前の人の画面データを残さない
-  } catch {
-    localStorage.removeItem(STORAGE_KEY);
-    clearCache();
+/** ログイン・新規登録の応答を受けて、ログインした状態にする。 */
+function enter(response: ApiResponse<AuthResponse>, failure: string): { success: boolean; error?: string; isAdmin?: boolean } {
+  const data = response.data;
+  if (!response.success || !data?.success) {
+    return { success: false, error: response.error || data?.error || failure };
   }
-  return null;
+  const isAdmin = !!data.isAdmin;
+  startSession({
+    isAdmin,
+    staff: data.staffInfo ?? null,
+    admin: data.adminInfo ?? null,
+    token: data.token || '',
+    // サーバーの有効期限と同じ（管理者は 8 時間、スタッフは 24 時間）
+    expiry: Date.now() + (isAdmin ? 8 : 24) * HOUR_MS,
+  });
+  return { success: true, isAdmin };
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [session] = useState(restoreSession);
-  const [staff, setStaff] = useState<StaffInfo | null>(session?.staff ?? null);
-  const [admin, setAdmin] = useState<AdminInfo | null>(session?.admin ?? null);
-  const [token, setToken] = useState<string | null>(session?.token ?? null);
-  const [isAdmin, setIsAdmin] = useState(session?.isAdmin ?? false);
+  const session = useSyncExternalStore(subscribeSession, getSession);
+  const sessionExpired = useSyncExternalStore(subscribeSession, isSessionExpired);
 
-  const login = useCallback(async (email: string, password: string) => {
-    try {
-      const normalizedEmail = email.trim().toLowerCase();
-      const response = await authApi.login(normalizedEmail, password);
-      if (response.success && response.data?.success) {
-        // 前にこの端末を使った人の画面データ（保存内容）を消してから切り替える
-        clearCache();
-        const data = response.data;
-        const tokenStr = data.token || '';
-        const isAdminLogin = !!data.isAdmin;
-        const staffInfo = data.staffInfo ?? null;
-        const adminInfo = data.adminInfo ?? null;
-
-        setIsAdmin(isAdminLogin);
-        setStaff(staffInfo);
-        setAdmin(adminInfo);
-        setToken(tokenStr);
-
-        const stored: StoredAuth = {
-          isAdmin: isAdminLogin,
-          staff: staffInfo,
-          admin: adminInfo,
-          token: tokenStr,
-          // 管理者は8h、スタッフは24h
-          expiry: Date.now() + (isAdminLogin ? 8 : 24) * 60 * 60 * 1000,
-        };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
-
-        return { success: true, isAdmin: isAdminLogin };
-      }
-      return {
-        success: false,
-        error: response.error || response.data?.error || 'ログインに失敗しました',
-      };
-    } catch {
-      return { success: false, error: 'ネットワークエラーが発生しました' };
-    }
+  // 期限が切れたまま入力を始めないよう、アプリに戻ってきたときに確かめる
+  // （閉じるときに確かめると、次に開いたときに理由を知らせられない）
+  useEffect(() => {
+    const check = () => {
+      if (document.visibilityState === 'visible') checkSessionExpiry();
+    };
+    document.addEventListener('visibilitychange', check);
+    window.addEventListener('focus', check);
+    return () => {
+      document.removeEventListener('visibilitychange', check);
+      window.removeEventListener('focus', check);
+    };
   }, []);
 
-  const register = useCallback(async (params: { name: string; email: string; password: string }) => {
-    try {
-      const normalizedEmail = params.email.trim().toLowerCase();
-      const response = await authApi.register({
-        name: params.name.trim(),
-        email: normalizedEmail,
-        password: params.password,
-      });
-      if (response.success && response.data?.success && response.data.staffInfo) {
-        clearCache();
-        const staffInfo = response.data.staffInfo;
-        const tokenStr = response.data.token || '';
+  const login = useCallback(
+    async (email: string, password: string) =>
+      enter(await authApi.login(email.trim().toLowerCase(), password), 'ログインに失敗しました'),
+    []
+  );
 
-        // セルフ登録は常にスタッフ。admin にはならない。
-        setIsAdmin(false);
-        setStaff(staffInfo);
-        setAdmin(null);
-        setToken(tokenStr);
+  const register = useCallback(
+    async (params: { name: string; email: string; password: string }) =>
+      enter(
+        await authApi.register({
+          name: params.name.trim(),
+          email: params.email.trim().toLowerCase(),
+          password: params.password,
+        }),
+        '登録に失敗しました'
+      ),
+    []
+  );
 
-        const stored: StoredAuth = {
-          isAdmin: false,
-          staff: staffInfo,
-          admin: null,
-          token: tokenStr,
-          expiry: Date.now() + 24 * 60 * 60 * 1000,
-        };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
-
-        return { success: true };
-      }
-      return {
-        success: false,
-        error: response.error || response.data?.error || '登録に失敗しました',
-      };
-    } catch {
-      return { success: false, error: 'ネットワークエラーが発生しました' };
-    }
-  }, []);
-
-  const logout = useCallback(() => {
-    setStaff(null);
-    setAdmin(null);
-    setToken(null);
-    setIsAdmin(false);
-    localStorage.removeItem(STORAGE_KEY);
-    // 画面データの保存内容も消す（共有端末で次の人に見えないように）
-    clearCache();
-  }, []);
+  const logout = useCallback(() => endSession(), []);
 
   const value: AuthContextType = {
-    isAuthenticated: !!staff || !!admin,
-    isAdmin,
-    staff,
-    admin,
-    token,
+    isAuthenticated: !!session?.staff || !!session?.admin,
+    isAdmin: session?.isAdmin ?? false,
+    staff: session?.staff ?? null,
+    admin: session?.admin ?? null,
+    sessionExpired,
     login,
     register,
     logout,

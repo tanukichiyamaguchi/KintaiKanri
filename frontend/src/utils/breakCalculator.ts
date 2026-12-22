@@ -21,36 +21,27 @@ export function getLegalBreakMinutes(elapsedMinutes: number): number {
   return 0;
 }
 
+/** "HH:MM" を分に変換。読めなければ null。 */
+export function toMinutes(time: string | undefined): number | null {
+  const m = /^(\d{1,2}):(\d{2})/.exec(time || '');
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+
 /**
  * "HH:MM" 形式の出退勤時刻から拘束時間（分）を算出。
+ * 退勤が出勤より前の時刻なら、翌日の退勤とみなす（サーバーの計算と同じ）。
  */
 export function calcElapsedMinutes(clockIn: string, clockOut: string): number {
-  if (!clockIn || !clockOut) return 0;
-  const [inH, inM] = clockIn.split(':').map(Number);
-  const [outH, outM] = clockOut.split(':').map(Number);
-  if (
-    Number.isNaN(inH) || Number.isNaN(inM) ||
-    Number.isNaN(outH) || Number.isNaN(outM)
-  ) {
-    return 0;
-  }
-  return outH * 60 + outM - (inH * 60 + inM);
+  const start = toMinutes(clockIn);
+  const end = toMinutes(clockOut);
+  if (start === null || end === null) return 0;
+  return end < start ? end + 24 * 60 - start : end - start;
 }
 
-/** 1日の所定労働時間（基本）。これを超えた分が残業。 */
+/** 出退勤と休憩から実働（分）を計算。 */
+export function computeWorkMinutes(clockIn: string, clockOut: string, breakMinutes: number): number {
+  return Math.max(0, calcElapsedMinutes(clockIn, clockOut) - breakMinutes);
+}
+
+/** 法定労働時間（1 日）。これを超えた分が残業。 */
 export const DAILY_STANDARD_MINUTES = 8 * 60;
-
-/**
- * 出退勤+休憩から実労働・残業を計算。
- */
-export function computeWorkAndOvertime(
-  clockIn: string,
-  clockOut: string,
-  breakMinutes: number
-): { workMinutes: number; overtimeMinutes: number } {
-  const elapsed = calcElapsedMinutes(clockIn, clockOut);
-  if (elapsed <= 0) return { workMinutes: 0, overtimeMinutes: 0 };
-  const work = Math.max(0, elapsed - breakMinutes);
-  const overtime = Math.max(0, work - DAILY_STANDARD_MINUTES);
-  return { workMinutes: work, overtimeMinutes: overtime };
-}

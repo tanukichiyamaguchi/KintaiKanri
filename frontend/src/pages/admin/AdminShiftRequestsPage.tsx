@@ -1,5 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useState, useMemo } from 'react';
 import {
   CalendarDays,
   AlertCircle,
@@ -12,11 +11,12 @@ import {
 import { useAuth } from '../../contexts/AuthContext';
 import { shiftRequestApi, staffApi, paidLeaveApi } from '../../api';
 import { refreshDashboard } from '../../api/dashboardStore';
-import type { ShiftRequest, StaffInfo, ShiftRequestOffDay, PaidLeaveRequest } from '../../types';
-import { Header, Loading, Modal, Spinner } from '../../components/common';
+import type { ShiftRequest, ShiftRequestOffDay, PaidLeaveRequest } from '../../types';
+import { useFetch } from '../../hooks/useFetch';
+import { FetchError, Header, Loading, Modal, Spinner } from '../../components/common';
+import { formatLocalDateTime } from '../../utils/calculations';
 import { availableTargetYearMonths } from '../../utils/shiftRequest';
-
-const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
+import { currentYearMonth, dayColor, formatDayLabel } from '../../utils/yearMonth';
 
 function formatTargetMonthLabel(ym: string): string {
   if (!ym) return '';
@@ -24,19 +24,8 @@ function formatTargetMonthLabel(ym: string): string {
   return `${y}年${Number(m)}月`;
 }
 
-function formatDayShort(dateStr: string): string {
-  const d = new Date(dateStr);
-  if (Number.isNaN(d.getTime())) return dateStr;
-  return `${d.getMonth() + 1}/${d.getDate()}（${WEEKDAYS[d.getDay()]}）`;
-}
-
-// 日付の文字色（日曜は赤、土曜は青）。表示する曜日とずれないよう、formatDayShort と同じ解釈にそろえる。
-function weekdayTextClass(dateStr: string): string {
-  const d = new Date(dateStr);
-  if (Number.isNaN(d.getTime())) return 'text-label';
-  if (d.getDay() === 0) return 'text-danger';
-  if (d.getDay() === 6) return 'text-info';
-  return 'text-label';
+function formatDayShort(ymd: string): string {
+  return `${Number(ymd.slice(5, 7))}/${formatDayLabel(ymd)}`;
 }
 
 // 小さいボタン（高さ 32px）の見た目はそのままに、押せる範囲だけを上下に広げて 44px にする
@@ -62,88 +51,41 @@ interface RequestGroup {
 }
 
 export function AdminShiftRequestsPage() {
-  const navigate = useNavigate();
-  const { isAuthenticated, isAdmin, admin } = useAuth();
+  const { admin } = useAuth();
 
   const targetCandidates = useMemo(() => {
-    const opens = availableTargetYearMonths(new Date());
-    const today = new Date();
-    const past: string[] = [];
-    for (let i = 1; i <= 3; i++) {
-      const d = new Date(today.getFullYear(), today.getMonth() + i, 1);
-      const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-      if (!opens.includes(ym)) past.push(ym);
-    }
-    return [...opens, ...past].sort();
+    const nextMonths = [1, 2, 3].map(n => currentYearMonth(n));
+    return [...new Set([...availableTargetYearMonths(), ...nextMonths])].sort();
   }, []);
 
   // デフォルトは「全期間」。必要に応じて月絞り込みに切り替える。
   const [rangeMode, setRangeMode] = useState<'all' | 'month'>('all');
-  const today0 = new Date();
-  const [filterMonth, setFilterMonth] = useState<string>(
-    targetCandidates.find(c => c >= `${today0.getFullYear()}-${String(today0.getMonth() + 1).padStart(2, '0')}`)
-      || targetCandidates[0]
-      || ''
-  );
+  const [filterMonth, setFilterMonth] = useState<string>(targetCandidates[0]);
   const [staffFilter, setStaffFilter] = useState<string>('');
-  const [staffList, setStaffList] = useState<StaffInfo[]>([]);
-  const [allRequests, setAllRequests] = useState<ShiftRequest[]>([]);
-  const [allPaid, setAllPaid] = useState<PaidLeaveRequest[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // 月とスタッフの絞り込みは画面側で行うため、全員・全月分を取得する。
+  // 有給の申請も同時に取得し、同じ画面で承認できるようにする。
+  const staffFetch = useFetch(staffApi.getList);
+  const requestsFetch = useFetch(shiftRequestApi.list);
+  const paidFetch = useFetch(paidLeaveApi.getAll);
+  const error = requestsFetch.error || paidFetch.error;
+  const isLoading = !requestsFetch.data || !paidFetch.data;
+  const reload = () => {
+    requestsFetch.reload();
+    paidFetch.reload();
+  };
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [pendingReject, setPendingReject] = useState<PendingReject | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [actionInFlight, setActionInFlight] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!isAuthenticated || !isAdmin) navigate('/');
-  }, [isAuthenticated, isAdmin, navigate]);
-
-  useEffect(() => {
-    (async () => {
-      const res = await staffApi.getList();
-      if (res.success && res.data) setStaffList(res.data);
-    })();
-  }, []);
-
-  const reload = useCallback(async () => {
-    setIsLoading(true);
-    setError(null);
-    try {
-      // 月フィルタはクライアント側で適用するため、ここでは全月分を取得する。
-      // 有給の申請も同時に取得し、同じ画面で承認できるようにする。
-      const [res, paidRes] = await Promise.all([
-        shiftRequestApi.list({ staffId: staffFilter || undefined }),
-        paidLeaveApi.getAll(),
-      ]);
-      if (res.success && res.data) setAllRequests(res.data);
-      else { setError(res.error || '取得に失敗しました'); setAllRequests([]); }
-      if (paidRes.success && paidRes.data) {
-        setAllPaid(paidRes.data.filter(p => !staffFilter || p.staffId === staffFilter));
-      } else {
-        setAllPaid([]);
-        if (res.success) setError(paidRes.error || '有給の申請を取得できませんでした');
-      }
-    } catch {
-      setError('取得に失敗しました');
-      setAllRequests([]);
-      setAllPaid([]);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [staffFilter]);
-
-  useEffect(() => { reload(); }, [reload]);
-
   // スタッフ × 月 で希望休と有給をまとめる（有給だけの月もまとまりを作る）
   const groups = useMemo(() => {
     const map = new Map<string, RequestGroup>();
-    allRequests.forEach(r => {
+    (requestsFetch.data ?? []).filter(r => !staffFilter || r.staffId === staffFilter).forEach(r => {
       const key = `${r.staffId}|${r.targetYearMonth}`;
       map.set(key, { key, staffId: r.staffId, staffName: r.staffName, targetYearMonth: r.targetYearMonth, shiftRequest: r, paid: [] });
     });
-    allPaid.forEach(p => {
+    (paidFetch.data ?? []).filter(p => !staffFilter || p.staffId === staffFilter).forEach(p => {
       const ym = String(p.leaveDate || '').slice(0, 7);
       if (!/^\d{4}-\d{2}$/.test(ym)) return;
       const key = `${p.staffId}|${ym}`;
@@ -153,7 +95,7 @@ export function AdminShiftRequestsPage() {
     });
     map.forEach(g => g.paid.sort((a, b) => (a.leaveDate < b.leaveDate ? -1 : 1)));
     return [...map.values()];
-  }, [allRequests, allPaid]);
+  }, [requestsFetch.data, paidFetch.data, staffFilter]);
 
   // 表示対象: rangeMode='month' の場合のみ月で絞り込み
   const requests = useMemo(() => {
@@ -201,7 +143,7 @@ export function AdminShiftRequestsPage() {
       if (res.success) {
         setMessage({ type: 'success', text: '希望休を承認しました' });
         refreshDashboard(true);
-        await reload();
+        reload();
       } else {
         setMessage({ type: 'error', text: res.error || '承認に失敗しました' });
       }
@@ -221,7 +163,7 @@ export function AdminShiftRequestsPage() {
       if (res.success) {
         setMessage({ type: 'success', text: '有給を承認しました（残日数が1日減りました）' });
         refreshDashboard(true);
-        await reload();
+        reload();
       } else {
         setMessage({ type: 'error', text: res.error || '承認に失敗しました' });
       }
@@ -258,7 +200,7 @@ export function AdminShiftRequestsPage() {
         setPendingReject(null);
         setRejectReason('');
         refreshDashboard(true);
-        await reload();
+        reload();
       } else {
         setMessage({ type: 'error', text: res.error || '却下に失敗しました' });
       }
@@ -292,7 +234,7 @@ export function AdminShiftRequestsPage() {
     // pending
     return (
       <li key={day.date} className="flex items-center gap-2 py-2.5">
-        <span className={`flex-1 min-w-0 t-body font-medium tabular ${weekdayTextClass(day.date)}`}>
+        <span className={`flex-1 min-w-0 t-body font-medium tabular ${dayColor(day.date)}`}>
           {formatDayShort(day.date)}
         </span>
         <button
@@ -342,7 +284,7 @@ export function AdminShiftRequestsPage() {
     }
     return (
       <li key={p.id} className="flex items-center gap-2 py-2.5">
-        <span className={`flex-1 min-w-0 t-body font-medium tabular ${weekdayTextClass(date)}`}>
+        <span className={`flex-1 min-w-0 t-body font-medium tabular ${dayColor(date)}`}>
           {formatDayShort(date)}
         </span>
         <button
@@ -448,7 +390,7 @@ export function AdminShiftRequestsPage() {
                 className="input"
               >
                 <option value="">全員</option>
-                {staffList.map(s => (
+                {(staffFetch.data ?? []).map(s => (
                   <option key={s.staffId} value={s.staffId}>{s.name}</option>
                 ))}
               </select>
@@ -460,16 +402,12 @@ export function AdminShiftRequestsPage() {
         <section className="section">
           <h2 className="section-header">
             提出された希望休・有給
-            <span className="tabular">{sorted.length}件</span>
+            {!isLoading && <span className="tabular">{sorted.length}件</span>}
           </h2>
 
+          {error && <FetchError error={error} onRetry={reload} className="mb-3" />}
           {isLoading ? (
-            <div className="card py-10"><Loading /></div>
-          ) : error ? (
-            <div className="callout callout-danger" role="alert">
-              <AlertCircle aria-hidden="true" />
-              <p className="break-words">{error}</p>
-            </div>
+            !error && <div className="card py-10"><Loading /></div>
           ) : sorted.length === 0 ? (
             <div className="card flex flex-col items-center gap-2 py-10 text-center">
               <CalendarDays className="h-9 w-9 text-label-4" aria-hidden="true" />
@@ -501,7 +439,7 @@ export function AdminShiftRequestsPage() {
                     </div>
                     {req && (
                       <p className="mt-1 t-caption text-label-2 tabular">
-                        提出: {req.submittedAt ? new Date(req.submittedAt).toLocaleString('ja-JP') : '-'}
+                        提出: {formatLocalDateTime(req.submittedAt) || '-'}
                       </p>
                     )}
 
@@ -607,7 +545,7 @@ export function AdminShiftRequestsPage() {
           {pendingReject && (
             <p className="t-subhead text-label-2">
               <span className="font-semibold text-label">{pendingReject.staffName}</span>{' '}
-              <span className={`font-semibold tabular ${weekdayTextClass(pendingReject.date)}`}>{formatDayShort(pendingReject.date)}</span> の{pendingReject.kind === 'paid' ? '有給' : '希望休'}を却下します。
+              <span className={`font-semibold tabular ${dayColor(pendingReject.date)}`}>{formatDayShort(pendingReject.date)}</span> の{pendingReject.kind === 'paid' ? '有給' : '希望休'}を却下します。
             </p>
           )}
           <label className="block">

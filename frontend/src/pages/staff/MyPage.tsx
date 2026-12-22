@@ -1,253 +1,62 @@
-import { useState, useEffect } from 'react';
-import { useNavigate, Link, useSearchParams } from 'react-router-dom';
-import {
-  Palmtree,
-  Wallet,
-  ChevronRight,
-  ChevronLeft,
-  AlertCircle,
-  CheckCircle,
-  CalendarDays,
-  FileText,
-  Download,
-  LogOut,
-} from 'lucide-react';
+import { useMemo, useState, type FormEvent } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { CalendarDays, ChevronRight, FileText, LogOut, Palmtree } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
-import { attendanceApi, paidLeaveApi, salaryApi, submissionApi } from '../../api';
-import type { AttendanceRecord, PaidLeaveBalance, MonthlySubmission, ClockGate } from '../../types';
-import { Header, Loading, Modal, SubmissionStatusBadge, SubmissionDeadlineBanner, PaidLeaveNoticeBanner } from '../../components/common';
-import { formatLocalDate, formatMinutesAsTime } from '../../utils/calculations';
+import { attendanceApi, localDateKey, paidLeaveApi, payrollApi, submissionApi } from '../../api';
+import { useAutoReload, useFetch } from '../../hooks/useFetch';
+import { useSave } from '../../hooks/useSave';
+import {
+  FetchError,
+  Field,
+  Header,
+  Loading,
+  Modal,
+  ModalButtons,
+  MonthStepper,
+  Notice,
+  PaidLeaveNoticeBanner,
+  Payslips,
+  SubmissionDeadlineBanner,
+  SubmissionStatusBadge,
+} from '../../components/common';
+import { extractLocalTimeHHMM, formatMinutesAsTime } from '../../utils/calculations';
+import { currentYearMonth, dayColor, formatDayLabel, formatYearMonth } from '../../utils/yearMonth';
 
-type Tab = 'attendance' | 'paidLeave' | 'salary';
+const TABS = [
+  { key: 'attendance', label: '勤怠履歴' },
+  { key: 'paidLeave', label: '有給休暇' },
+  { key: 'salary', label: '給与明細' },
+] as const;
 
 export function MyPage() {
-  const navigate = useNavigate();
-  const { staff, isAuthenticated, logout } = useAuth();
+  const { staff, logout } = useAuth();
+  const staffId = staff?.staffId ?? '';
 
   // 打刻画面の「年5日の有給」のお知らせから ?tab=paidLeave で開かれたら、有給休暇のタブを出す
   const [searchParams] = useSearchParams();
-  const [activeTab, setActiveTab] = useState<Tab>(() => {
-    const t = searchParams.get('tab');
-    return t === 'paidLeave' || t === 'salary' || t === 'attendance' ? t : 'attendance';
-  });
-  const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
-  const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth() + 1);
-  const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
-  const [paidLeave, setPaidLeave] = useState<PaidLeaveBalance | null>(null);
-  const [submission, setSubmission] = useState<MonthlySubmission | null>(null);
-  const [gate, setGate] = useState<ClockGate | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [activeTab, setActiveTab] = useState(() => TABS.find(tab => tab.key === searchParams.get('tab'))?.key ?? 'attendance');
+  const [attendanceMonth, setAttendanceMonth] = useState(() => currentYearMonth());
+  const [payslipMonth, setPayslipMonth] = useState(() => currentYearMonth(-1)); // ふつうは先月分がいちばん新しい明細
 
-  // Paid leave request modal
-  const [showLeaveModal, setShowLeaveModal] = useState(false);
-  const [leaveDate, setLeaveDate] = useState('');
-  const [isRequesting, setIsRequesting] = useState(false);
-
-  // Redirect if not authenticated
-  useEffect(() => {
-    if (!isAuthenticated || !staff) {
-      navigate('/');
-    }
-  }, [isAuthenticated, staff, navigate]);
-
-  // 前月出勤簿の提出期限アラート / 打刻ブロック状態を取得（タブや月に依存しない）
-  // 出勤簿の提出直後にバナーが消えるよう、フォーカス・タブ復帰でも再取得する
-  useEffect(() => {
-    if (!staff) return;
-    const staffId = staff.staffId;
-    const fetchGate = async () => {
-      try {
-        const res = await submissionApi.clockGate(staffId);
-        if (res.success && res.data) setGate(res.data);
-      } catch {
-        // 非クリティカル: バナーが出ないだけ
-      }
-    };
-    fetchGate();
-    const onVisible = () => { if (document.visibilityState === 'visible') fetchGate(); };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('focus', fetchGate);
-    return () => {
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('focus', fetchGate);
-    };
-  }, [staff]);
-
-  // Fetch attendance data
-  useEffect(() => {
-    if (!staff || activeTab !== 'attendance') return;
-    const staffId = staff.staffId;
-
-    async function fetchAttendance() {
-      setIsLoading(true);
-      setError(null);
-      try {
-        const response = await attendanceApi.getMonthly(staffId, selectedYear, selectedMonth);
-        if (response.success && response.data) {
-          setAttendance(response.data);
-        } else {
-          setError(response.error || '勤怠データの取得に失敗しました');
-        }
-      } catch {
-        setError('勤怠データの取得に失敗しました');
-      } finally {
-        setIsLoading(false);
-      }
-    }
-
-    fetchAttendance();
-  }, [staff, selectedYear, selectedMonth, activeTab]);
-
-  // Fetch submission status for selected month
-  useEffect(() => {
-    if (!staff || activeTab !== 'attendance') return;
-    const staffId = staff.staffId;
-
-    async function fetchSubmission() {
-      const yearMonth = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
-      try {
-        const response = await submissionApi.getStatus(staffId, yearMonth);
-        if (response.success && response.data) {
-          setSubmission(response.data);
-        } else {
-          setSubmission(null);
-        }
-      } catch {
-        setSubmission(null);
-      }
-    }
-
-    fetchSubmission();
-  }, [staff, selectedYear, selectedMonth, activeTab]);
-
-  // Fetch paid leave data
-  useEffect(() => {
-    if (!staff || activeTab !== 'paidLeave') return;
-    const staffId = staff.staffId;
-
-    async function fetchPaidLeave() {
-      setIsLoading(true);
-      setError(null);
-      try {
-        const response = await paidLeaveApi.getBalance(staffId);
-        if (response.success && response.data) {
-          setPaidLeave(response.data);
-        } else {
-          setError(response.error || '有給情報の取得に失敗しました');
-        }
-      } catch {
-        setError('有給情報の取得に失敗しました');
-      } finally {
-        setIsLoading(false);
-      }
-    }
-
-    fetchPaidLeave();
-  }, [staff, activeTab]);
-
-  const handlePreviousMonth = () => {
-    if (selectedMonth === 1) {
-      setSelectedYear(selectedYear - 1);
-      setSelectedMonth(12);
-    } else {
-      setSelectedMonth(selectedMonth - 1);
-    }
-  };
-
-  const handleNextMonth = () => {
-    if (selectedMonth === 12) {
-      setSelectedYear(selectedYear + 1);
-      setSelectedMonth(1);
-    } else {
-      setSelectedMonth(selectedMonth + 1);
-    }
-  };
-
-  const handleRequestPaidLeave = async () => {
-    if (!staff || !leaveDate) return;
-
-    setIsRequesting(true);
-    try {
-      const response = await paidLeaveApi.request(staff.staffId, leaveDate);
-      if (response.success) {
-        setMessage({ type: 'success', text: '有給休暇を申請しました' });
-        setShowLeaveModal(false);
-        setLeaveDate('');
-        // Refresh data
-        const balanceResponse = await paidLeaveApi.getBalance(staff.staffId);
-        if (balanceResponse.success && balanceResponse.data) {
-          setPaidLeave(balanceResponse.data);
-        }
-      } else {
-        setMessage({ type: 'error', text: response.error || '申請に失敗しました' });
-      }
-    } catch {
-      setMessage({ type: 'error', text: '申請に失敗しました' });
-    } finally {
-      setIsRequesting(false);
-    }
-  };
-
-  const handleDownloadPdf = () => {
-    if (!staff) return;
-    const url = salaryApi.getPdf(staff.staffId, selectedYear, selectedMonth);
-    window.open(url, '_blank');
-  };
-
-  const formatDate = (dateStr: string): string => {
-    const date = new Date(dateStr);
-    const weekdays = ['日', '月', '火', '水', '木', '金', '土'];
-    return `${date.getDate()}日（${weekdays[date.getDay()]}）`;
-  };
-
-  const formatTime = (timeStr?: string): string => {
-    if (!timeStr) return '-';
-    const date = new Date(timeStr);
-    return date.toLocaleTimeString('ja-JP', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-  };
-
-  // 日付の文字色（日曜は赤・土曜は青）
-  const weekdayColor = (dateStr: string): string => {
-    const day = new Date(dateStr).getDay();
-    return day === 0 ? 'text-danger' : day === 6 ? 'text-info' : '';
-  };
-
-  const tabs: { key: Tab; label: string }[] = [
-    { key: 'attendance', label: '勤怠履歴' },
-    { key: 'paidLeave', label: '有給休暇' },
-    { key: 'salary', label: '給与明細' },
-  ];
-
-  // 月の切り替えボタン（‹ ›）
-  const monthButtonClass =
-    'grid h-11 w-11 flex-shrink-0 place-items-center rounded-[10px] text-tint transition-colors enabled:active:bg-fill';
-  // 日別の表のセル
-  const thClass = 't-footnote font-medium text-label-2 py-2.5 px-1.5 text-right first:pl-4 first:text-left last:pr-4';
-  const tdClass = 'whitespace-nowrap py-2.5 px-1.5 text-right first:pl-4 first:text-left last:pr-4';
+  // 前月の出勤簿の提出期限のお知らせ。提出した直後に消えるよう、画面に戻ったときにも取り直す
+  const gate = useFetch(useMemo(() => () => submissionApi.clockGate(staffId), [staffId]));
+  useAutoReload(gate.reload);
 
   return (
     <div className="page">
       <Header title="マイページ" />
 
       <main className="page-content">
-        {/* 出勤簿 提出期限アラート / 打刻ブロック通知 */}
-        <SubmissionDeadlineBanner gate={gate} />
+        <SubmissionDeadlineBanner gate={gate.data ?? null} />
 
-        {/* Tabs */}
         <div className="segmented mt-2" role="tablist" aria-label="表示する内容">
-          {tabs.map(tab => (
+          {TABS.map(tab => (
             <button
               key={tab.key}
               type="button"
               role="tab"
               aria-selected={activeTab === tab.key}
-              onClick={() => { setActiveTab(tab.key); setError(null); setMessage(null); }}
+              onClick={() => setActiveTab(tab.key)}
               className="segmented-item"
             >
               {tab.label}
@@ -255,233 +64,10 @@ export function MyPage() {
           ))}
         </div>
 
-        {/* Message */}
-        {message && (
-          <div
-            className={`callout mt-4 ${message.type === 'success' ? 'callout-success' : 'callout-danger'}`}
-            role={message.type === 'error' ? 'alert' : 'status'}
-          >
-            {message.type === 'success' ? (
-              <CheckCircle aria-hidden="true" />
-            ) : (
-              <AlertCircle aria-hidden="true" />
-            )}
-            <p className="font-medium break-words">{message.text}</p>
-          </div>
-        )}
+        {activeTab === 'attendance' && <AttendanceHistory staffId={staffId} yearMonth={attendanceMonth} onChangeMonth={setAttendanceMonth} />}
+        {activeTab === 'paidLeave' && <PaidLeaveSection staffId={staffId} />}
+        {activeTab === 'salary' && <PayslipSection yearMonth={payslipMonth} onChangeMonth={setPayslipMonth} />}
 
-        {/* Error */}
-        {error && (
-          <div className="callout callout-danger mt-4" role="alert">
-            <AlertCircle aria-hidden="true" />
-            <p className="font-medium break-words">{error}</p>
-          </div>
-        )}
-
-        {/* 勤怠履歴: Month Selector */}
-        {activeTab === 'attendance' && (
-          <section className="section">
-            <div className="card !p-1.5 flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={handlePreviousMonth}
-                className={monthButtonClass}
-                aria-label="前月"
-              >
-                <ChevronLeft className="h-6 w-6" strokeWidth={2.2} aria-hidden="true" />
-              </button>
-              <h2 className="t-headline tabular text-center">
-                {selectedYear}年{selectedMonth}月
-              </h2>
-              <button
-                type="button"
-                onClick={handleNextMonth}
-                className={monthButtonClass}
-                aria-label="次月"
-              >
-                <ChevronRight className="h-6 w-6" strokeWidth={2.2} aria-hidden="true" />
-              </button>
-            </div>
-          </section>
-        )}
-
-        {/* Submission Status (attendance tab only) */}
-        {activeTab === 'attendance' && submission && (
-          <section className="section">
-            <div className="list-group">
-              <div className="list-row">
-                <span className="list-row-title t-body">
-                  {selectedYear}年{selectedMonth}月の提出状況
-                </span>
-                <SubmissionStatusBadge status={submission.status} />
-              </div>
-              {submission.status === 'rejected' && submission.rejectionReason && (
-                <div className="list-row">
-                  <p className="list-row-title t-subhead text-danger break-words">
-                    差戻理由: {submission.rejectionReason}
-                  </p>
-                </div>
-              )}
-            </div>
-            {(submission.status === 'submitted' || submission.status === 'approved') && (
-              <p className="section-footer">編集ロック中</p>
-            )}
-          </section>
-        )}
-
-        {/* 勤怠履歴: Content */}
-        {activeTab === 'attendance' && (
-          isLoading ? (
-            <div className="card mt-4 py-8">
-              <Loading message="読み込み中..." />
-            </div>
-          ) : attendance.length === 0 ? (
-            <div className="card mt-4 py-8 text-center">
-              <p className="t-subhead text-label-2">この月の勤怠データはありません</p>
-            </div>
-          ) : (
-            <>
-              {/* Summary */}
-              <section className="section">
-                <div className="card grid grid-cols-2 gap-3">
-                  <div className="tile">
-                    <p className="t-footnote text-label-2">出勤日数</p>
-                    <p className="t-title2 tabular mt-1">
-                      {attendance.filter(r => r.workMinutes > 0).length}
-                      <span className="t-subhead ml-0.5 font-normal text-label-2">日</span>
-                    </p>
-                  </div>
-                  <div className="tile">
-                    <p className="t-footnote text-label-2">総労働時間</p>
-                    <p className="t-title2 tabular mt-1">
-                      {formatMinutesAsTime(
-                        attendance.reduce((sum, r) => sum + r.workMinutes, 0)
-                      )}
-                    </p>
-                  </div>
-                </div>
-              </section>
-
-              {/* Records */}
-              <section className="section">
-                <div className="card !p-0 overflow-x-auto">
-                  <table className="w-full t-subhead tabular">
-                    <thead>
-                      <tr>
-                        <th scope="col" className={thClass}>日付</th>
-                        <th scope="col" className={thClass}>出勤</th>
-                        <th scope="col" className={thClass}>退勤</th>
-                        <th scope="col" className={thClass}>休憩</th>
-                        <th scope="col" className={thClass}>実働</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {attendance.map(record => (
-                        <tr key={record.date} className="border-t-[0.5px] border-separator">
-                          <td className={`${tdClass} ${weekdayColor(record.date)}`}>{formatDate(record.date)}</td>
-                          <td className={tdClass}>{formatTime(record.clockIn)}</td>
-                          <td className={tdClass}>
-                            {formatTime(record.clockOut)}
-                          </td>
-                          <td className={tdClass}>
-                            {record.breakMinutes > 0 ? `${record.breakMinutes}分` : '-'}
-                          </td>
-                          <td className={`${tdClass} font-medium`}>
-                            {record.workMinutes > 0 ? formatMinutesAsTime(record.workMinutes) : '-'}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-            </>
-          )
-        )}
-
-        {activeTab === 'paidLeave' && (
-          <>
-            {/* 年5日の有給のお知らせ（期限の6か月前から・5日取れば消える） */}
-            {!isLoading && paidLeave?.notice && (
-              <div className="mt-4">
-                <PaidLeaveNoticeBanner notice={paidLeave.notice} />
-              </div>
-            )}
-
-            {/* 有給の申請（スタッフには有給の日数・取得の一覧は見せない） */}
-            <section className="section">
-              <div className="card !pt-6 text-center">
-                <span className="mx-auto grid h-12 w-12 place-items-center rounded-xl bg-icon-green text-white">
-                  <Palmtree className="h-7 w-7" aria-hidden="true" />
-                </span>
-                <p className="t-headline mt-3">有給休暇</p>
-                <p className="t-footnote mt-1.5 text-label-2">
-                  有給で休みたい日を申請できます。先の月の分は「希望休」の画面からも申請できます。
-                </p>
-
-                {/* Request Button */}
-                <button
-                  type="button"
-                  onClick={() => setShowLeaveModal(true)}
-                  className="btn btn-filled btn-block mt-6"
-                >
-                  有給休暇を申請する
-                </button>
-              </div>
-              <p className="section-footer">有給の日数は管理者が管理しています。わからないことは管理者に相談してください。</p>
-            </section>
-          </>
-        )}
-
-        {activeTab === 'salary' && (
-          <>
-            {/* Month Selector */}
-            <section className="section">
-              <div className="card !p-1.5 flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={handlePreviousMonth}
-                  className={monthButtonClass}
-                  aria-label="前月"
-                >
-                  <ChevronLeft className="h-6 w-6" strokeWidth={2.2} aria-hidden="true" />
-                </button>
-                <h2 className="t-headline tabular text-center">
-                  {selectedYear}年{selectedMonth}月分
-                </h2>
-                <button
-                  type="button"
-                  onClick={handleNextMonth}
-                  className={monthButtonClass}
-                  aria-label="次月"
-                >
-                  <ChevronRight className="h-6 w-6" strokeWidth={2.2} aria-hidden="true" />
-                </button>
-              </div>
-            </section>
-
-            <section className="section">
-              <div className="card py-8 text-center">
-                <span className="mx-auto grid h-12 w-12 place-items-center rounded-xl bg-icon-purple text-white">
-                  <Wallet className="h-7 w-7" aria-hidden="true" />
-                </span>
-                <p className="t-subhead mt-3 text-label-2">
-                  給与明細をPDFでダウンロードできます
-                </p>
-                <button
-                  type="button"
-                  onClick={handleDownloadPdf}
-                  className="btn btn-filled mt-5"
-                >
-                  <Download aria-hidden="true" />
-                  PDFをダウンロード
-                </button>
-              </div>
-            </section>
-          </>
-        )}
-
-        {/* 出勤簿・申請一覧へ */}
         <section className="section">
           <div className="list-group">
             <Link to="/attendance" className="list-row list-row-with-icon">
@@ -501,7 +87,6 @@ export function MyPage() {
           </div>
         </section>
 
-        {/* アカウント */}
         <section className="section">
           <h2 className="section-header">アカウント</h2>
           <div className="list-group">
@@ -516,45 +101,220 @@ export function MyPage() {
           </div>
         </section>
       </main>
+    </div>
+  );
+}
 
-      {/* Paid Leave Request Modal */}
-      <Modal
-        isOpen={showLeaveModal}
-        onClose={() => { setShowLeaveModal(false); setLeaveDate(''); }}
-        title="有給休暇申請"
-        size="sm"
-      >
-        <div className="pt-2">
-          <label className="block">
-            <span className="label">取得希望日</span>
-            <input
-              type="date"
-              value={leaveDate}
-              onChange={e => setLeaveDate(e.target.value)}
-              className="input"
-              min={formatLocalDate(new Date())}
-            />
-          </label>
+interface MonthProps {
+  /** 表示する月 'YYYY-MM' */
+  yearMonth: string;
+  onChangeMonth: (yearMonth: string) => void;
+}
 
-          <div className="mt-6 grid grid-cols-2 gap-3">
-            <button
-              type="button"
-              onClick={() => { setShowLeaveModal(false); setLeaveDate(''); }}
-              className="btn btn-gray"
-            >
-              キャンセル
-            </button>
-            <button
-              type="button"
-              onClick={handleRequestPaidLeave}
-              disabled={!leaveDate || isRequesting}
-              className="btn btn-filled"
-            >
-              {isRequesting ? '申請中...' : '申請する'}
-            </button>
-          </div>
+/** 選んだ月の打刻の記録と、出勤簿の提出状況。 */
+function AttendanceHistory({ staffId, yearMonth, onChangeMonth }: MonthProps & { staffId: string }) {
+  const { data: records, error, reload } = useFetch(
+    useMemo(() => {
+      const [year, month] = yearMonth.split('-').map(Number);
+      return () => attendanceApi.getMonthly(staffId, year, month);
+    }, [staffId, yearMonth])
+  );
+  const { data: submission } = useFetch(useMemo(() => () => submissionApi.getStatus(staffId, yearMonth), [staffId, yearMonth]));
+
+  const thClass = 't-footnote font-medium text-label-2 py-2.5 px-1.5 text-right first:pl-4 first:text-left last:pr-4';
+  const tdClass = 'whitespace-nowrap py-2.5 px-1.5 text-right first:pl-4 first:text-left last:pr-4';
+
+  return (
+    <>
+      <section className="section">
+        <div className="card !p-1.5">
+          <MonthStepper value={yearMonth} onChange={onChangeMonth} />
         </div>
-      </Modal>
+      </section>
+
+      {submission && (
+        <section className="section">
+          <div className="list-group">
+            <div className="list-row">
+              <span className="list-row-title t-body">{formatYearMonth(yearMonth)}の提出状況</span>
+              <SubmissionStatusBadge status={submission.status} />
+            </div>
+            {submission.status === 'rejected' && submission.rejectionReason && (
+              <div className="list-row">
+                <p className="list-row-title t-subhead text-danger break-words">差戻理由: {submission.rejectionReason}</p>
+              </div>
+            )}
+          </div>
+          {(submission.status === 'submitted' || submission.status === 'approved') && <p className="section-footer">編集ロック中</p>}
+        </section>
+      )}
+
+      {error && <FetchError error={error} onRetry={reload} className="mt-4" />}
+      {!records ? (
+        !error && <LoadingCard />
+      ) : records.length === 0 ? (
+        <p className="card mt-4 py-8 text-center t-subhead text-label-2">この月の勤怠データはありません</p>
+      ) : (
+        <>
+          <section className="section">
+            <div className="card grid grid-cols-2 gap-3">
+              <div className="tile">
+                <p className="t-footnote text-label-2">出勤日数</p>
+                <p className="t-title2 tabular mt-1">
+                  {records.filter(r => r.workMinutes > 0).length}
+                  <span className="t-subhead ml-0.5 font-normal text-label-2">日</span>
+                </p>
+              </div>
+              <div className="tile">
+                <p className="t-footnote text-label-2">総労働時間</p>
+                <p className="t-title2 tabular mt-1">{formatMinutesAsTime(records.reduce((sum, r) => sum + r.workMinutes, 0))}</p>
+              </div>
+            </div>
+          </section>
+
+          <section className="section">
+            <div className="card !p-0 overflow-x-auto">
+              <table className="w-full t-subhead tabular">
+                <thead>
+                  <tr>
+                    {['日付', '出勤', '退勤', '休憩', '実働'].map(label => (
+                      <th key={label} scope="col" className={thClass}>{label}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {records.map(record => (
+                    <tr key={record.date} className="border-t-[0.5px] border-separator">
+                      <td className={`${tdClass} ${dayColor(record.date)}`}>{formatDayLabel(record.date)}</td>
+                      <td className={tdClass}>{extractLocalTimeHHMM(record.clockIn) || '-'}</td>
+                      <td className={tdClass}>{extractLocalTimeHHMM(record.clockOut) || '-'}</td>
+                      <td className={tdClass}>{record.breakMinutes > 0 ? `${record.breakMinutes}分` : '-'}</td>
+                      <td className={`${tdClass} font-medium`}>{record.workMinutes > 0 ? formatMinutesAsTime(record.workMinutes) : '-'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      )}
+    </>
+  );
+}
+
+/** 有給の申請。スタッフには有給の日数・取得の一覧は見せない（年 5 日のお知らせだけ出す）。 */
+function PaidLeaveSection({ staffId }: { staffId: string }) {
+  const { data, error, reload } = useFetch(useMemo(() => () => paidLeaveApi.getBalance(staffId), [staffId]));
+  const [isRequesting, setIsRequesting] = useState(false);
+  const [done, setDone] = useState('');
+
+  return (
+    <>
+      {done && <Notice type="success" className="mt-4">{done}</Notice>}
+      {error && <FetchError error={error} onRetry={reload} className="mt-4" />}
+      {data?.notice && (
+        <div className="mt-4">
+          <PaidLeaveNoticeBanner notice={data.notice} />
+        </div>
+      )}
+
+      <section className="section">
+        <div className="card !pt-6 text-center">
+          <span className="mx-auto grid h-12 w-12 place-items-center rounded-xl bg-icon-green text-white">
+            <Palmtree className="h-7 w-7" aria-hidden="true" />
+          </span>
+          <p className="t-headline mt-3">有給休暇</p>
+          <p className="t-footnote mt-1.5 text-label-2">
+            有給で休みたい日を申請できます。先の月の分は「希望休」の画面からも申請できます。
+          </p>
+          <button
+            type="button"
+            onClick={() => { setDone(''); setIsRequesting(true); }}
+            className="btn btn-filled btn-block mt-6"
+          >
+            有給休暇を申請する
+          </button>
+        </div>
+        <p className="section-footer">有給の日数は管理者が管理しています。わからないことは管理者に相談してください。</p>
+      </section>
+
+      {isRequesting && (
+        <PaidLeaveModal
+          staffId={staffId}
+          onClose={() => setIsRequesting(false)}
+          onDone={() => {
+            setIsRequesting(false);
+            setDone('有給休暇を申請しました');
+            reload();
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+function PaidLeaveModal({ staffId, onClose, onDone }: { staffId: string; onClose: () => void; onDone: () => void }) {
+  const [date, setDate] = useState('');
+  const { isSaving, error, setError, save } = useSave();
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!date) return setError('休みたい日を選んでください');
+    const res = await save(() => paidLeaveApi.request(staffId, date));
+    if (res.success) onDone();
+  };
+
+  return (
+    <Modal isOpen onClose={onClose} title="有給休暇申請" size="sm">
+      <form onSubmit={handleSubmit} noValidate className="space-y-4 pt-2">
+        <Field label="取得希望日">
+          <input type="date" value={date} onChange={e => setDate(e.target.value)} className="input" min={localDateKey()} />
+        </Field>
+        {error && <Notice type="error">{error}</Notice>}
+        <ModalButtons isSaving={isSaving} onClose={onClose} label={isSaving ? '申請中...' : '申請する'} />
+      </form>
+    </Modal>
+  );
+}
+
+/** 確定した給与の明細。 */
+function PayslipSection({ yearMonth, onChangeMonth }: MonthProps) {
+  const { data, error, reload } = useFetch(
+    useMemo(() => {
+      const [year, month] = yearMonth.split('-').map(Number);
+      return () => payrollApi.payslip(year, month);
+    }, [yearMonth])
+  );
+  return (
+    <>
+      <section className="section">
+        <div className="card !p-1.5">
+          <MonthStepper value={yearMonth} onChange={onChangeMonth} suffix="分" />
+        </div>
+      </section>
+
+      {error && <FetchError error={error} onRetry={reload} className="mt-4" />}
+      {!data ? (
+        !error && <LoadingCard />
+      ) : data.slip ? (
+        <div className="mt-4">
+          <Payslips slips={[data.slip]} yearMonth={yearMonth} />
+        </div>
+      ) : (
+        <p className="card mt-4 py-8 text-center t-subhead text-label-2">
+          {formatYearMonth(yearMonth)}分の給与明細はまだありません。
+          <br />
+          給与が確定すると、ここに表示されます。
+        </p>
+      )}
+    </>
+  );
+}
+
+function LoadingCard() {
+  return (
+    <div className="card mt-4 py-8">
+      <Loading message="読み込み中..." />
     </div>
   );
 }

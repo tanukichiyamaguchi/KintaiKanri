@@ -6,7 +6,9 @@ import { attendanceApi, submissionApi, readCache, writeCache, localDateKey } fro
 import type { ClockType, WorkStatus, ClockRecord, ClockGate, PaidLeaveNotice } from '../../types';
 import { Header, Modal, SubmissionDeadlineBanner, PaidLeaveNoticeBanner, Spinner } from '../../components/common';
 import { WorkRing } from '../../components/common/WorkRing';
+import { toJapanTime } from '../../utils/calculations';
 import { computeWorkedMinutes, formatDuration } from '../../utils/workTime';
+import { formatMonthDay } from '../../utils/yearMonth';
 
 interface ClockCache {
   status: WorkStatus;
@@ -16,10 +18,8 @@ interface ClockCache {
   plNotice?: PaidLeaveNotice | null;
 }
 
-const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
-
 function hhmm(d: Date): string {
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return toJapanTime(d).slice(11, 16);
 }
 
 export function ClockPage() {
@@ -176,7 +176,9 @@ export function ClockPage() {
       const response = await attendanceApi.clock(staff.staffId, type);
       if (response.success) {
         const label = type === 'clock_in' ? '出勤' : '退勤';
-        setMessage({ type: 'success', text: `${label}を記録しました（${hhmm(new Date(optimisticTime))}）` });
+        // 端末の時計がずれているとサーバーの時刻で記録されるので、記録された時刻を出す
+        const recordedTime = response.data?.today?.records?.find(r => r.type === type)?.time || optimisticTime;
+        setMessage({ type: 'success', text: `${label}を記録しました（${hhmm(new Date(recordedTime))}）` });
         // 【高速化 1-B】打刻レスポンスに同梱された today/gate があればそれを
         // 正として反映し、追加の getToday/clockGate 往復を省略する
         // （デモモード等で同梱が無い場合のみフォールバックで再取得）。
@@ -251,7 +253,7 @@ export function ClockPage() {
     return { label: '今日の打刻は完了しています', icon: <CheckCircle2 aria-hidden="true" />, onClick: undefined, disabled: true, style: 'btn-gray' };
   })();
 
-  const dateLabel = `${now.getMonth() + 1}月${now.getDate()}日（${WEEKDAYS[now.getDay()]}）`;
+  const dateLabel = formatMonthDay(toJapanTime(now).slice(0, 10));
 
   return (
     <div className="page">
@@ -270,7 +272,7 @@ export function ClockPage() {
             <p className="t-subhead text-label-2">{dateLabel}</p>
             <p className="font-rounded tabular leading-none mt-1.5" aria-live="off">
               <span className="text-[60px] font-semibold tracking-tight">{hhmm(now)}</span>
-              <span className="ml-1 text-[22px] font-medium text-label-3">{String(now.getSeconds()).padStart(2, '0')}</span>
+              <span className="ml-1 text-[22px] font-medium text-label-3">{toJapanTime(now).slice(17)}</span>
             </p>
             <span className={`pill ${statusPill.cls} mt-3`}>{statusPill.text}</span>
           </WorkRing>

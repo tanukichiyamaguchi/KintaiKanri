@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import type { DashboardSummary } from '../types';
 import { dashboardApi } from './index';
-import { readCache, writeCache, onCacheCleared } from './cache';
+import { readCache, writeCache, onCacheCleared, localDateKey } from './cache';
 
 /**
  * 管理者ダッシュボードのまとめ取得（スタッフの今日の状態・承認待ち件数）を
@@ -13,19 +13,22 @@ import { readCache, writeCache, onCacheCleared } from './cache';
  * - 同時に何度呼ばれても、取得中のリクエストは 1 つにまとめる。
  */
 
-const CACHE_KEY = 'dashboard:summary';
+// 「今日の状態」を翌日に出さないよう、日付ごとに保存する
+const cacheKey = () => 'dashboard:' + localDateKey();
 // 直前の取得からこの時間以内なら、force でない限り取り直さない
 const MIN_INTERVAL_MS = 10_000;
 
 interface DashboardState {
   data: DashboardSummary | undefined;
+  day: string; // data がいつの日のものか
   updatedAt: number;
   refreshing: boolean;
   error: string | null;
 }
 
 let state: DashboardState = {
-  data: readCache<DashboardSummary>(CACHE_KEY),
+  data: readCache<DashboardSummary>(cacheKey()),
+  day: localDateKey(),
   updatedAt: 0,
   refreshing: false,
   error: null,
@@ -45,6 +48,10 @@ onCacheCleared(() => {
 
 export function refreshDashboard(force = false): Promise<void> {
   if (inflight) return inflight;
+  if (state.day !== localDateKey()) {
+    // 開いたまま日付が変わったら、前の日の内容は消す
+    setState({ data: undefined, day: localDateKey(), updatedAt: 0 });
+  }
   if (!force && state.updatedAt && Date.now() - state.updatedAt < MIN_INTERVAL_MS) {
     return Promise.resolve();
   }
@@ -53,8 +60,8 @@ export function refreshDashboard(force = false): Promise<void> {
     .summary()
     .then(res => {
       if (res.success && res.data) {
-        writeCache(CACHE_KEY, res.data);
-        setState({ data: res.data, updatedAt: Date.now(), refreshing: false, error: null });
+        writeCache(cacheKey(), res.data);
+        setState({ data: res.data, day: localDateKey(), updatedAt: Date.now(), refreshing: false, error: null });
       } else {
         setState({ refreshing: false, error: res.error || '最新の情報を取得できませんでした' });
       }

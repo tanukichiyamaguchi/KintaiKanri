@@ -8,7 +8,7 @@ type Mode = 'login' | 'signup';
 
 export function LoginPage() {
   const navigate = useNavigate();
-  const { login, register, isAuthenticated, isAdmin } = useAuth();
+  const { login, register, isAuthenticated, isAdmin, sessionExpired } = useAuth();
   const ids = useId();
 
   const [mode, setMode] = useState<Mode>('login');
@@ -223,10 +223,12 @@ export function LoginPage() {
               )}
           </div>
 
-          {error && (
-            <div className="callout callout-danger mt-4" role="alert">
+          {(error || sessionExpired) && (
+            <div className={`callout mt-4 ${error ? 'callout-danger' : 'callout-warning'}`} role="alert">
               <AlertCircle aria-hidden="true" />
-              <p className="font-medium break-words">{error}</p>
+              <p className="font-medium break-words">
+                {error || 'ログインの有効期限が切れました。もう一度ログインしてください'}
+              </p>
             </div>
           )}
 
