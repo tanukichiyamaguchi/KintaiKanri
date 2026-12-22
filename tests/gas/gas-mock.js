@@ -10,7 +10,7 @@
  *   - セルを結合すると、最初の空でない値だけが左上に残る。固定した行・列をまたぐ結合は例外になる
  * 見た目だけの操作（色・罫線・列幅など）は何もしない。
  *
- * __host（harness.mjs が渡す）: now() / hmacSha256(value, key) / uuid() / log(text)
+ * __host（harness.mjs が渡す）: now() / hmacSha256(value, key) / uuid() / log(text) / steps（反映とロックの順番の記録）
  */
 (function () {
   const RealDate = Date;
@@ -217,7 +217,7 @@
     openById: () => book,
     getActiveSpreadsheet: () => book,
     getActive: () => book,
-    flush: () => {},
+    flush: () => { __host.steps.push('反映'); },
     getUi: () => { if (!__host.ui) throw new Error('この状況では SpreadsheetApp.getUi() を呼び出せません'); return __host.ui; },
     newDataValidation: () => { const rule = { checkbox: false }; const b = { requireCheckbox: () => { rule.checkbox = true; return b; }, build: () => rule }; return b; },
     BorderStyle: { SOLID: 'SOLID', SOLID_MEDIUM: 'SOLID_MEDIUM' },
@@ -299,7 +299,12 @@
     remove: k => { cache.delete(k); },
   };
   globalThis.CacheService = { getScriptCache: () => cacheApi };
-  const lock = { tryLock: () => !__host.lockBusy, waitLock: () => { if (__host.lockBusy) throw new Error('ロックのタイムアウト'); }, releaseLock: () => {}, hasLock: () => true };
+  const lock = {
+    tryLock: () => !__host.lockBusy,
+    waitLock: () => { if (__host.lockBusy) throw new Error('ロックのタイムアウト'); },
+    releaseLock: () => { __host.steps.push('ロックを外す'); },
+    hasLock: () => true,
+  };
   globalThis.LockService = { getScriptLock: () => lock, getUserLock: () => lock, getDocumentLock: () => lock };
   const triggers = [];
   globalThis.ScriptApp = {

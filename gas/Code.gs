@@ -2010,8 +2010,26 @@ function withDataLock_(fn) {
   try {
     return fn();
   } finally {
+    releaseDataLock_(lock);
+  }
+}
+
+/** 書いた内容をシートに反映し終えてから、ロックを外す（次の処理が、書く前の内容を読まないように）。 */
+function releaseDataLock_(lock) {
+  try {
+    SpreadsheetApp.flush();
+  } finally {
     try { lock.releaseLock(); } catch (e) { /* ignore */ }
   }
+}
+
+/**
+ * 画面に出ていた状態（seenStatus）と、今の状態が違うときの知らせ。同じなら空文字。
+ * ほかの管理者が先に承認・却下したものを、古い画面から上書きしないため。seenStatus を送らない古い画面では確かめない。
+ */
+function seenStatusError_(body, status) {
+  const seen = body && body.seenStatus ? String(body.seenStatus) : '';
+  return !seen || seen === status ? '' : '画面を開いた後に「' + localizeEnumValue_(status) + '」に変わっています。画面を読み込み直してください';
 }
 
 /** 有給休暇シートの全行を読む（取得日は 'YYYY-MM-DD'、状態は英語キーに正規化）。 */
@@ -2329,11 +2347,15 @@ function paidLeaveDayProblem_(staff, ymd) {
   return payrollLockError_(staff.staff_id, ymd.slice(0, 7));
 }
 
-/** 給与を確定した月の勤怠・申請・有給は変えられない。変えられない理由を返す（変えられるなら空文字）。 */
-function payrollLockError_(staffId, yearMonth) {
-  return isPayrollFinalized_(staffId, Number(yearMonth.slice(0, 4)), Number(yearMonth.slice(5)))
-    ? 'この月の給与は確定済みのため、変更できません。先に「給与計算」で確定を取り消してください'
-    : '';
+/**
+ * 給与を確定した月の勤怠・申請・有給は変えられない。変えられない理由を返す（変えられるなら空文字）。
+ * byStaff: スタッフの画面に出すとき（スタッフは確定を取り消せない）。
+ */
+function payrollLockError_(staffId, yearMonth, byStaff) {
+  if (!isPayrollFinalized_(staffId, Number(yearMonth.slice(0, 4)), Number(yearMonth.slice(5)))) return '';
+  return byStaff
+    ? 'この月の給与は確定済みです。直したいときは、管理者に連絡してください'
+    : 'この月の給与は確定済みのため、変更できません。先に「給与計算」で確定を取り消してください';
 }
 
 // ============================================================
@@ -2813,7 +2835,7 @@ function ensurePaidLeaveGrantsCurrent_(force) {
       remember();
       return summary;
     } finally {
-      try { userLock.releaseLock(); } catch (e) { /* ignore */ }
+      releaseDataLock_(userLock);
     }
   } catch (e) {
     Logger.log('ensurePaidLeaveGrantsCurrent_ failed: ' + (e && e.message ? e.message : e));
@@ -3338,7 +3360,7 @@ function runShiftPaidLeaveSync_(force) {
       try { if (cache) cache.put(SHIFT_PAID_LEAVE_SYNC_CACHE_KEY, '1', SHIFT_PAID_LEAVE_SYNC_SECONDS); } catch (e) { /* ignore */ }
       return res;
     } finally {
-      try { userLock.releaseLock(); } catch (e) { /* ignore */ }
+      releaseDataLock_(userLock);
     }
   } catch (e) {
     Logger.log('ensureShiftPaidLeaveSynced_ failed: ' + (e && e.message ? e.message : e));
@@ -3527,7 +3549,7 @@ function saveAttendanceCore_(body, session) {
   if (!byAdmin && (submissionStatus === 'submitted' || submissionStatus === 'approved')) {
     return { success: false, error: 'この月は提出済みのため編集できません' };
   }
-  const locked = payrollLockError_(staffId, yearMonth);
+  const locked = payrollLockError_(staffId, yearMonth, !byAdmin);
   if (locked) return { success: false, error: locked };
   const staff = readSheetRows_(SHEETS.STAFF_MASTER).find(function (s) { return String(s.staff_id) === staffId; });
   if (!staff) return { success: false, error: 'スタッフが見つかりません' };

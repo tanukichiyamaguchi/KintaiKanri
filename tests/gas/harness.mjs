@@ -38,6 +38,7 @@ export function createGas(options = {}) {
       return passwordHashes.get(key);
     },
     lockBusy: false,
+    steps: [],
     ui: null,
   };
   const context = vm.createContext({ __host: host });

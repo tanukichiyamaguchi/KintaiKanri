@@ -131,6 +131,12 @@ test('管理者としての保存には、管理者のログインが必要。�
   assert.deepEqual([row['編集者'], row['編集者種別'], row['理由']], ['管理 花', '管理者', '打刻もれ']);
 });
 
+test('保存は、ロックを外す前にシートへ反映し終える', () => {
+  const shop = createShop();
+  save(shop, [{ date: '2026-12-09', clockIn: '10:00', clockOut: '19:00' }]);
+  assert.deepEqual(shop.gas.host.steps.slice(-2), ['反映', 'ロックを外す']);
+});
+
 test('ほかの操作と重なったら、保存しないで知らせる', () => {
   const shop = createShop();
   shop.gas.host.lockBusy = true;
