@@ -20,7 +20,7 @@
 - 介護保険料（40歳以上65歳未満のみ）
 - 所得税・住民税・年末調整（管理者が画面で入力）
 - 遅刻・早退控除（個人都合として承認された分だけ。会社都合と10分以内は控除なし）
-- 欠勤控除（承認された欠勤だけ）
+- 欠勤控除（承認された欠勤と、シフト表に「欠勤」と書いた日）
 
 ### 計算フロー
 ```
@@ -34,7 +34,7 @@
 | ファイル | 内容 |
 |---------|------|
 | `gas/Payroll.gs` | 全計算ロジック（ここだけで計算する） |
-| `tests/gas/payroll.test.mjs` | 給与計算の自動テスト |
+| `tests/gas/payroll*.test.mjs` | 給与計算の自動テスト |
 | `frontend/src/types/index.ts` | 給与・料率・決まりの型 |
 | `frontend/src/pages/admin/SalaryManagement.tsx` / `PayrollModals.tsx` | 給与計算の画面、税額・歩合の入力 |
 | `frontend/src/pages/admin/Settings.tsx` | 給与計算の決まり・保険料率の設定 |
@@ -50,6 +50,6 @@
 ## 作業手順
 
 1. `gas/Payroll.gs` の先頭のコメントと、関係する関数を確認
-2. `tests/gas/payroll.test.mjs` に、手で計算した期待値のテストを足す
+2. `tests/gas/payroll*.test.mjs` に、手で計算した期待値のテストを足す
 3. 計算ロジックを修正・追加
 4. `node --test tests/gas/*.test.mjs` と、画面を変えたときは `npm run build` で確認
