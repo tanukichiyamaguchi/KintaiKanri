@@ -2125,8 +2125,29 @@ function writePaidLeave_(write) {
 }
 
 /**
+ * 残日数を、ほかの記録（writeRecords(undo) で書く）とまとめて書き換える。member: readPaidLeaveStaff_ の結果。
+ * 書いている間は、残日数を数字ではない印にしておく。途中で止まって元に戻せなくても印が残り、自動の付与・時効が止まって、
+ * 管理者の画面に数え直しの案内が出る（自動の処理の途中で片方だけが変わって、だれも気づかない、ということがないように）。
+ */
+function writePaidLeaveBalance_(member, balance, writeRecords) {
+  const before = member.staff.paid_leave_balance;
+  if (balance === paidLeaveBalanceFromCell_(before)) {
+    writePaidLeave_(writeRecords);
+    return;
+  }
+  writePaidLeave_(function (undo) {
+    updateRowWithUndo_(member, member, { paid_leave_balance: '書き込みの途中（もとは ' + paidLeaveBalanceLabel_(before) + '）' }, function (restore) {
+      undo(function (isUndone) { if (isUndone) restore(); }); // ほかの記録を元に戻せなかったときは、印を残す
+    });
+    writeRecords(undo);
+    updateRowWithUndo_(member, member, { paid_leave_balance: balance }, undo);
+  });
+}
+
+/**
  * いくつかのシートに、まとめて書く。どれかを書けなかったときは、先に書いた分を元に戻してからエラーにする。
  * write(undo) の中では、1 つ書く前に毎回、undo(元に戻す処理) を呼ぶ。label: エラーの文に出す、書くものの名前
+ * 元に戻す処理は、後に書いた分から順に行う（引数: ここまで、すべて元に戻せたか）。
  */
 function writeAllOrNothing_(label, write) {
   const undos = [];
@@ -2136,18 +2157,26 @@ function writeAllOrNothing_(label, write) {
   } catch (e) {
     Logger.log('writeAllOrNothing_ failed: ' + (e && e.message ? e.message : e));
     undos.push(function () { SpreadsheetApp.flush(); });
-    const failed = undos.filter(function (fn) {
+    let isUndone = true;
+    let retries = 3; // Google 側の失敗は続くことがあるので、少し待ってやり直す（すべてを合わせて 3 回まで）
+    const undoOne = function (fn) {
       try {
-        fn();
-        return false;
+        fn(isUndone);
       } catch (e2) {
         Logger.log('writeAllOrNothing_: undo failed: ' + (e2 && e2.message ? e2.message : e2));
-        return true;
+        if (!retries) {
+          isUndone = false;
+          return;
+        }
+        retries--;
+        Utilities.sleep(1000);
+        undoOne(fn);
       }
-    });
-    throw new Error(failed.length
-      ? label + 'を保存する途中でエラーになり、元に戻せませんでした。画面を読み込み直して、' + label + 'が正しいか確かめてください'
-      : label + 'を保存できなかったため、元に戻しました。少し待ってから、もう一度お試しください');
+    };
+    undos.forEach(undoOne);
+    throw new Error(isUndone
+      ? label + 'を保存できなかったため、元に戻しました。少し待ってから、もう一度お試しください'
+      : label + 'を保存する途中でエラーになり、元に戻せませんでした。画面を読み込み直して、' + label + 'が正しいか確かめてください');
   }
 }
 
@@ -2987,10 +3016,7 @@ function planPaidLeaveDay_(ctx, staff, ymd, change) {
 /** planPaidLeaveDay_ の計画を、有給の記録（writeLeave(undo) で書く）とまとめて書く。member: readPaidLeaveStaff_ の結果。 */
 function savePaidLeaveDay_(member, plan, writeLeave) {
   if (!plan.lapse) {
-    writePaidLeave_(function (undo) {
-      writeLeave(undo);
-      updateRowWithUndo_(member, member, { paid_leave_balance: plan.balance }, undo);
-    });
+    writePaidLeaveBalance_(member, plan.balance, writeLeave);
     return;
   }
   const row = plan.lapse.row;
@@ -3032,11 +3058,7 @@ function processPaidLeaveGrants_(todayYmd) {
       const member = readPaidLeaveStaff_(sid);
       const plan = planPaidLeaveGrantsForStaff_(member.staff, mine, today, leaveDates);
       if (!plan.entries.length) return;
-      // 記録 → 残日数の順に書く（途中で処理が止まっても、同じ付与を二度足さない）
-      writePaidLeave_(function (undo) {
-        appendPaidLeaveGrantEntries_(ledgerCtx, plan.entries, undo);
-        if (plan.balance !== plan.startBalance) updateRowWithUndo_(member, member, { paid_leave_balance: plan.balance }, undo);
-      });
+      writePaidLeaveBalance_(member, plan.balance, function (undo) { appendPaidLeaveGrantEntries_(ledgerCtx, plan.entries, undo); });
       changes.push({ staffId: sid, name: s.name || '', entries: plan.entries });
     } catch (e) {
       error = e;
