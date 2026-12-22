@@ -129,8 +129,9 @@ test('打刻・申請や有給の承認と取り消しは、次の自動処理�
   clock('clock_out');
   assert.deepEqual(log(10), [480, '']);
   const { id } = shop.staff('applications/create', { staffId: ICHIRO, date: '2026-12-08', type: 'absence', reason: '私用', details: {} }).data;
+  assert.match(log(8)[1], /承認待ちの申請があります/);
   shop.admin('applications/approve', { id });
-  assert.match(log(8)[1], /^欠勤/);
+  assert.equal(log(8)[1], '欠勤');
   shop.admin('applications/reject', { id, rejectionReason: '有給に変更' });
   assert.doesNotMatch(log(8)[1], /^欠勤/);
   const { requestId } = shop.admin('paid-leave/register', { staffId: ICHIRO, leaveDate: '2026-12-08' }).data;
@@ -139,6 +140,11 @@ test('打刻・申請や有給の承認と取り消しは、次の自動処理�
   assert.notEqual(log(8)[1], '有給');
   shop.admin('paid-leave/update', { requestId, status: 'approved' });
   assert.equal(log(8)[1], '有給');
+  // 有給の申請は、承認待ちのまま却下したときも
+  const waiting = shop.staff('paid-leave/request', { staffId: ICHIRO, leaveDate: '2026-12-24' });
+  assert.match(log(24)[1], /承認待ちの申請があります/);
+  assert.equal(shop.admin('paid-leave/update', { requestId: waiting.requestId, status: 'rejected', reason: '人手が足りないため' }).success, true);
+  assert.equal(log(24)[1], '');
 });
 
 test('出勤簿をすべて作り直す（メニュー）: 全員・全部の月を作り、元の勤怠シートは隠す。ほかの処理と重なったら知らせる', () => {

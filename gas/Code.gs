@@ -2309,6 +2309,7 @@ function handlePaidLeaveRequest(body) {
       };
     }
     const requestId = appendPaidLeaveRow_(ctx, staff, leaveDate, new Date().toISOString());
+    markAttendanceLogDirty_(staffId, leaveDate.slice(0, 7));
     return { success: true, requestId: requestId };
   });
 }
@@ -2429,7 +2430,9 @@ function handleUpdatePaidLeaveStatus(body) {
     // 理由だけの変更と、承認待ちの却下は、残日数も給与も変わらない（給与を確定した月でも、残日数が読めなくても、できる）
     if (leave.status === status || (status === 'rejected' && leave.status !== 'approved')) {
       writePaidLeave_(writeLeave);
-      return leave.status === status ? unchanged : { success: true };
+      if (leave.status === status) return unchanged;
+      markAttendanceLogDirty_(leave.staffId, leave.date.slice(0, 7));
+      return { success: true };
     }
 
     const member = readPaidLeaveStaff_(leave.staffId);
@@ -4253,6 +4256,8 @@ function createApplicationCore_(body, staff) {
     overtime_min: minutes(d.overtimeMinutes),
     status: 'pending', submitted_at: new Date().toISOString(),
   }));
+  // 出勤簿の備考に、承認待ちの申請があることが載る
+  markAttendanceLogDirty_(staffId, date.slice(0, 7));
   return { success: true, data: { id } };
 }
 
