@@ -153,7 +153,7 @@ test('遅れた分だけ遅くまで働いた日は控除しない。10 分以�
 
 test('欠勤は承認されると 1 日分を引く。申請も記録もない日は確定できない', () => {
   const missing = november({ work: { 4: null } });
-  hasMessage(missing.payroll('2026-11'), '出勤の記録も申請もありません: 11/4');
+  assert.match(messages(missing.payroll('2026-11'), 'error').join(), /出勤の記録も申請もありません.*: 11\/4/);
   assert.equal(missing.finalize('2026-11').success, false);
   const shop = november({ work: { 4: null }, applications: [['absence', 'approved']] });
   const { slip } = shop.payroll('2026-11');
@@ -257,6 +257,7 @@ test('標準報酬月額が未登録なら仮の額で計算し、確定でき�
   hasMessage(shop.payroll('2026-11'), '仮に 260,000 円として');
   assert.match(shop.finalize('2026-11').error, /標準報酬月額が登録されていません/);
   shop.setStaff(ICHIRO, { standard_monthly: '未加入', employment_enrollment: '未加入' });
+  shop.tax('2026-11', ICHIRO, 5000, 10000);
   const { slip, issues } = shop.payroll('2026-11');
   assert.deepEqual(issues, []);
   assert.equal(slip.totalDeduction, 15000);
@@ -274,7 +275,7 @@ test('決まり・料率・税額が未登録なら、金額を推測しない�
 
 test('保険料率: 月ごとに変わり、登録した月の率を優先し、年度が変わって未登録なら止める', () => {
   const shop = createShop({ now: '2027-05-10 12:00' });
-  const rate = ym => shop.gas.call('insuranceRatesFor_', ym);
+  const rate = ym => JSON.parse(shop.gas.evaluate(`JSON.stringify(insuranceRatesFor_(readInsuranceRates_().rows, '${ym}'))`));
   assert.equal(rate('2026-02'), null);
   assert.deepEqual([rate('2026-03').childSupport, rate('2026-03').employment], [0, 0.55]);
   assert.deepEqual([rate('2026-04').childSupport, rate('2026-04').employment], [0.115, 0.5]);
@@ -307,7 +308,7 @@ test('シートに直接入力された誤りがあれば、0 円や古い率で
   };
   assert.match(problems(shop => append(shop, 'incentiveSheetName_(2026, 11)', 'INCENTIVE_HEADERS', {
     staff_id: 's100001', name: '試験 一郎', item_name: '店販', amount: 30000,
-  })), /歩合_202611 に、スタッフIDが一致しない行があります.*: 試験 一郎/);
+  })), /歩合_202611 に、この月の給与計算の対象でない人の行があります.*: 試験 一郎/);
   assert.match(problems(shop => append(shop, 'incentiveSheetName_(2026, 11)', 'INCENTIVE_HEADERS', {
     staff_id: ICHIRO, item_name: '店販', amount: '30,000円',
   })), /歩合の金額が、円単位の数字ではありません/);
@@ -335,11 +336,11 @@ test('シートに直接入力された誤りがあれば、0 円や古い率で
   assert.match(problems(shop => append(shop, 'SHEETS.INSURANCE_RATES', 'INSURANCE_RATE_HEADERS', {
     effective_date: '2026-11', health_insurance_rate: 0.04925, child_support_rate: 0.115, nursing_insurance_rate: 0.81,
     pension_rate: 9.15, employment_insurance_rate: 0.5,
-  })), /保険料率: 健康保険は、本人負担分の率を/);
+  })), /保険料率: 2026-11 分からの登録に誤りがあります。健康保険は、本人負担分の率を/);
   assert.match(problems(shop => append(shop, 'SHEETS.INSURANCE_RATES', 'INSURANCE_RATE_HEADERS', {
     effective_date: '2026-11', health_insurance_rate: 4.925, child_support_rate: 0.115, nursing_insurance_rate: 0.81,
     pension_rate: '', employment_insurance_rate: 0.5,
-  })), /保険料率: 厚生年金は、本人負担分の率を/);
+  })), /保険料率: .*厚生年金は、本人負担分の率を/);
   assert.match(problems(shop => append(shop, 'SHEETS.PAYROLL_SETTINGS', 'PAYROLL_SETTING_HEADERS', {
     effective_month: '2026-10', annual_holidays: '105日', daily_work_minutes: 480, variable_hours: 'なし',
   })), /年間休日数は/);

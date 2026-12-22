@@ -92,11 +92,14 @@ export function createShop({ now = '2026-12-10 12:00', settings = {} } = {}) {
     approveMonth(id, ym) {
       gas.appendRow('月次提出', [id, '', ym, '承認', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z', '管理 花', '', '']);
     },
-    tax(ym, id, incomeTax, residentTax, more = {}) {
-      return shop.admin('payroll/inputs', {
-        year: Number(ym.slice(0, 4)), month: Number(ym.slice(5)), staffId: id, before: shop.payroll(ym, id).inputs,
-        incomeTax, residentTax, yearEndAdjustment: 0, incentives: [], ...more,
+    /** 画面と同じ順で、歩合 → 税額を保存する。more.before を渡すと、開いたままの古い画面からの保存になる。 */
+    tax(ym, id, incomeTax, residentTax, { incentives, ...more } = {}) {
+      const save = body => shop.admin('payroll/inputs', {
+        year: Number(ym.slice(0, 4)), month: Number(ym.slice(5)), staffId: id, before: shop.payroll(ym, id).inputs, ...body,
       });
+      if (incentives) save({ incentives });
+      const { taxableAmount } = shop.payroll(ym, id).slip;
+      return save({ incomeTax, residentTax, yearEndAdjustment: 0, taxableAmount, ...more });
     },
     /** 給与計算の画面で見る 1 人分。 */
     payroll(ym, id = ICHIRO) {

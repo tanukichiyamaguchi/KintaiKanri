@@ -1774,7 +1774,7 @@ function handleGetStaffDetail(params) {
       standardMonthly: staff.standard_monthly || '',
       employmentEnrollment: staff.employment_enrollment || '',
       retireDate: toYmdString_(staff.retire_date),
-      // 月給・交通費・標準報酬月額を途中で変えたときの、前の額（古い順）
+      // 月給・交通費・標準報酬月額・雇用保険を途中で変えたときの、前の内容（古い順）
       payHistory: readSheetRows_(SHEETS.PAY_HISTORY)
         .filter(function (h) { return String(h.staff_id) === String(staffId); })
         .map(function (h) {
@@ -1783,6 +1783,7 @@ function handleGetStaffDetail(params) {
             monthlySalary: safeNumber_(h.monthly_salary, 0),
             transportation: safeNumber_(h.transportation, 0),
             standardMonthly: h.standard_monthly || '',
+            employmentEnrollment: h.employment_enrollment || '',
           };
         })
         .sort(function (a, b) { return a.untilMonth < b.untilMonth ? -1 : 1; }),
@@ -1951,18 +1952,8 @@ function updateStaffCore_(body, session) {
   if (check) return check;
   if (nextBalance !== balance) values.paid_leave_balance = leaveBalanceInput_(nextBalance, recount && recount.balance);
 
-  // 月給・交通費・標準報酬月額: 何月分の給与から変えるかを決めて、それまでの額を残す。
-  // 未登録だったものを初めて登録するときは、前の月の計算にも同じ額を使う
-  const before = payTermsFor_([], current, '');
-  const next = payTermsFor_([], Object.assign({}, current, values), '');
-  const changesRegistered = (before.monthlySalary > 0
-      && (before.monthlySalary !== next.monthlySalary || before.transportation !== next.transportation))
-    || (before.standardMonthly !== '' && before.standardMonthly !== next.standardMonthly);
-  if (changesRegistered) {
-    const fromMonth = formatYearMonthValue_(body.payFromMonth);
-    if (!fromMonth) return { success: false, error: '月給・交通費・標準報酬月額を、何月分の給与から変えるかを選んでください' };
-    recordPayTermsChange_(current, next, fromMonth, session.name);
-  }
+  const termsError = keepOldPayTerms_(current, values, body.payFromMonth, session.name);
+  if (termsError) return { success: false, error: termsError };
 
   setRowValuesByColumnNames_(table.sheet, index + 2, table.headers, rows[index + 1], values);
 
@@ -3637,56 +3628,40 @@ function attendanceTimeCell_(ymd, hhmm) {
 // Shift parser & handlers
 // ============================================================
 
-/**
- * シフトセル文字列をパース。
- *  - "9:00-18:00" → { isOff:false, startTime, endTime }
- *  - "休"          → { isOff:true }
- *  - 末尾 "(仮)"   → tentative:true
- */
 /** シフト表のセルが「有給」を表すか（有給・有休・有給休暇・年休。空白は無視）。 */
 function isPaidLeaveShiftText_(text) {
   const t = String(text == null ? '' : text).replace(/[\s　]/g, '');
   return t === '有給' || t === '有休' || t === '有給休暇' || t === '年休';
 }
 
+/**
+ * シフト表の 1 つのセルを読む。「(仮)」が付いていれば isTentative（まだ決まっていない予定）。
+ *   「10:00-19:00」 → startTime・endTime   「休」「公休」「×」など → isOff   「有給」 → isOff と isPaidLeave
+ *   「欠勤」 → isAbsence（本人が申請できないときに、管理者が書く）   読めない書き方 → parseError   空欄 → null
+ */
 function parseShiftCell_(cellValue) {
-  if (cellValue == null) return { defined: false, isTentative: false, isOff: false };
-  let raw;
-  if (cellValue instanceof Date) {
-    raw = String(cellValue);
-  } else {
-    raw = String(cellValue);
-  }
-  raw = raw.trim();
-  if (!raw) return { defined: false, isTentative: false, isOff: false };
+  const raw = cellValue == null ? '' : String(cellValue).trim();
+  if (!raw) return null;
+  const text = raw.normalize('NFKC').replace(/\s/g, ''); // 全角の英数字・記号を半角にそろえる
+  const cell = { isOff: false, isTentative: text.indexOf('(仮)') !== -1, rawCell: raw };
+  const cleaned = text.replace(/\(仮\)/g, '');
 
-  // 半角・全角の "(仮)" 両対応
-  const tentative = /[\(（]仮[\)）]/.test(raw);
-  const cleaned = raw.replace(/[\(（]仮[\)）]/g, '').trim();
+  if (/^(お?休み?|休日|公休|定休日?|希望?休|off|[×✕✖x]|[-ー―‐–—−])$/i.test(cleaned)) return Object.assign(cell, { isOff: true });
+  // 有給は勤務しない日なので、休みとして扱う。有給の記録への反映（残日数を減らす）は syncShiftPaidLeave_ が行う
+  if (isPaidLeaveShiftText_(cleaned)) return Object.assign(cell, { isOff: true, isPaidLeave: true });
+  if (cleaned === '欠勤') return Object.assign(cell, { isAbsence: true });
 
-  if (cleaned === '休' || cleaned === '×' || cleaned === '-' || cleaned === 'OFF' || cleaned === 'off') {
-    return { defined: true, isOff: true, isTentative: tentative, rawCell: raw };
-  }
-  // 有給（勤務しない日なので休みとして扱い、表示は「有給」にする）。
-  // 有給の記録への反映（残日数を減らす）は syncShiftPaidLeave_ が行う。
-  if (isPaidLeaveShiftText_(cleaned)) {
-    return { defined: true, isOff: true, isPaidLeave: true, isTentative: tentative, rawCell: raw };
-  }
-
-  // 全角コロン・全角ハイフン・全角数字を半角に正規化
-  const normalized = cleaned
-    .replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
-    .replace(/[:：]/g, ':')
-    .replace(/[~〜ー―—–-]/g, '-');
-
-  const m = normalized.match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+  const m = cleaned.match(/^(\d{1,2}):(\d{2})[-~〜ー―‐–—−](\d{1,2}):(\d{2})$/);
   if (m) {
-    const startTime = String(m[1]).padStart(2, '0') + ':' + m[2];
-    const endTime = String(m[3]).padStart(2, '0') + ':' + m[4];
-    return { defined: true, isOff: false, isTentative: tentative, startTime, endTime, rawCell: raw };
+    const startTime = pad2_(m[1]) + ':' + m[2];
+    const endTime = pad2_(m[3]) + ':' + m[4];
+    // 「10:00-9:00」「10:00-10:00」「10:60-19:00」などの打ち間違いを、長い予定とみなさない
+    const minutes = minutesBetween_(startTime, endTime);
+    if (m[1] < 24 && m[2] < 60 && m[3] < 30 && m[4] < 60 && minutes > 0 && minutes < 15 * 60) {
+      return Object.assign(cell, { startTime: startTime, endTime: endTime });
+    }
   }
-
-  return { defined: true, isOff: false, isTentative: tentative, parseError: raw, rawCell: raw };
+  return Object.assign(cell, { parseError: raw });
 }
 
 /** シフト表の見出し（氏名）→ スタッフ ID。同じ氏名の退職者がいれば、在籍中の人を優先する。 */
@@ -3699,66 +3674,68 @@ function staffIdsByName_(staffRows) {
 }
 
 /**
- * 月次のシフトシート（shift_YYYYMM）から全スタッフ × 全日付分の Shift[] を返す。
- * 別の月の日付の行は使わず、数（skippedRows）だけを返す。前の月のシートを複製して作っている途中に、
- * 前の月の「有給」などを読み取って、有給を登録したり取り消したりしないため。
+ * その月のシフト表（シフト_YYYYMM。古い名前 shift_YYYYMM でもよい）を読む。shifts は、記入のあるセルを 1 つずつ。
+ *   skippedRows  別の月の日付の行の数。前の月のシートを複製して作っている途中に、前の月の「有給」などを読み取って、
+ *                有給を登録したり取り消したりしないため、使わない
+ *   problems     日付が抜けている・同じ日の予定が 2 つあるなど、直すまで給与を計算できないことの説明
  */
 function readShiftSheet_(year, month, nameToIdOpt) {
-  const ss = getSpreadsheet();
-  // 新名 (シフト_YYYYMM) を優先。無ければ旧名 (shift_YYYYMM) もフォールバックで参照する。
   const name = shiftSheetName(year, month);
-  let sheet = ss.getSheetByName(name);
-  if (!sheet) {
-    const legacy = 'shift_' + year + String(month).padStart(2, '0');
-    sheet = ss.getSheetByName(legacy);
-  }
-  if (!sheet) return { exists: false, shifts: [], skippedRows: 0 };
+  const ss = getSpreadsheet();
+  const sheet = ss.getSheetByName(name) || ss.getSheetByName('shift_' + year + pad2_(month));
+  if (!sheet) return { exists: false, shifts: [], skippedRows: 0, problems: [] };
 
+  const ym = year + '-' + pad2_(month);
   const data = sheet.getDataRange().getValues();
-  if (data.length < 2) return { exists: true, shifts: [], skippedRows: 0 };
-
-  const headers = data[0].map(h => h == null ? '' : String(h).trim());
-  // column 0 = 日付, column 1 = 曜日, column 2..N = staff names
-  const staffCols = [];
-  for (let c = 2; c < headers.length; c++) {
-    if (headers[c]) staffCols.push({ name: headers[c], col: c });
-  }
-
+  // A 列 = 日付、B 列 = 曜日、C 列から右 = スタッフの氏名
+  const staffCols = data[0].map(function (h, c) { return { name: String(h == null ? '' : h).trim(), col: c }; })
+    .filter(function (sc) { return sc.col >= 2 && sc.name; });
   // スタッフ名 → staff_id（呼び出し側で作ってあれば使い回す）
   const nameToId = nameToIdOpt || staffIdsByName_(readSheetRows_(SHEETS.STAFF_MASTER));
 
-  const shifts = [];
+  const dates = {}; // 行がある日
+  const cells = {}; // 氏名と日付ごとの予定
+  const doubled = [];
   let skippedRows = 0;
   for (let r = 1; r < data.length; r++) {
-    const dateRaw = data[r][0];
-    if (!dateRaw) continue;
-    const dateStr = formatDateValue_(dateRaw, year, month);
-    if (!dateStr) continue;
-    if (dateStr.slice(0, 7) !== year + '-' + pad2_(month)) {
+    const date = formatDateValue_(data[r][0], year, month);
+    if (!date) continue;
+    if (date.slice(0, 7) !== ym) {
       skippedRows++;
       continue;
     }
-
-    staffCols.forEach(sc => {
-      const parsed = parseShiftCell_(data[r][sc.col]);
-      if (!parsed.defined) return;
-      const staffId = nameToId[nameKey_(sc.name)];
-      shifts.push({
-        staffId: staffId || '',
-        staffName: sc.name,
-        date: dateStr,
-        startTime: parsed.startTime,
-        endTime: parsed.endTime,
-        isOff: parsed.isOff,
-        isPaidLeave: parsed.isPaidLeave === true,
-        isTentative: parsed.isTentative,
-        parseError: parsed.parseError,
-        rawCell: parsed.rawCell
-      });
+    dates[date] = true;
+    staffCols.forEach(function (sc) {
+      const shift = parseShiftCell_(data[r][sc.col]);
+      const key = nameKey_(sc.name) + ' ' + date;
+      const other = cells[key];
+      if (!shift || (other && other.rawCell === shift.rawCell)) return;
+      if (other) doubled.push(sc.name + ' ' + shortDate_(date));
+      const both = other && other.rawCell + '・' + shift.rawCell;
+      cells[key] = Object.assign({ staffId: nameToId[nameKey_(sc.name)] || '', staffName: sc.name, date: date },
+        // 同じ人の同じ日に違う予定があれば、どちらか分からないので、読み取れない日として扱う
+        other ? { isOff: false, isTentative: false, parseError: both, rawCell: both } : shift);
     });
   }
 
-  return { exists: true, shifts: shifts, skippedRows: skippedRows };
+  const missing = [];
+  for (let d = 1; d <= daysInMonth_(year, month); d++) {
+    if (!dates[ym + '-' + pad2_(d)]) missing.push(month + '/' + d);
+  }
+  const problems = [];
+  if (missing.length) problems.push(name + ' の A 列に、行がないか、読み取れない日付があります（「' + month + '/1」の形で書いてください）: ' + listSome_(missing));
+  if (doubled.length) problems.push(name + ' に、同じ日の予定が 2 つあります（日付の行か、氏名の列が重なっています）: ' + listSome_(doubled));
+  return {
+    exists: true,
+    shifts: Object.keys(cells).map(function (key) { return cells[key]; }),
+    skippedRows: skippedRows,
+    problems: problems,
+  };
+}
+
+/** 「、」でつなぐ。多いときは、はじめの 10 個と残りの数だけにする。 */
+function listSome_(items) {
+  return items.slice(0, 10).join('、') + (items.length > 10 ? ' ほか ' + (items.length - 10) + ' 件' : '');
 }
 
 /**
@@ -5276,7 +5253,7 @@ function buildAttendanceLog_(src, staff) {
   const total = { days: 0, leave: 0, absence: 0, am: 0, pm: 0, work: 0, overtime: 0, legalHoliday: 0, night: 0, planned: 0 };
   const empty = [];
   const rows = allDays.filter(function (d) { return d.inMonth; }).map(function (d) {
-    const j = judgeWorkDay_(d, dailyMinutes);
+    const j = judgeWorkDay_(d);
     const spans = d.clockIn && d.clockOut && !d.timeError ? workSpans_(d.clockIn, d.clockOut, d.breakMinutes) : [];
     const am = spans[0] ? spans[0][1] - spans[0][0] : 0;
     const pm = spans[1] ? spans[1][1] - spans[1][0] : 0;

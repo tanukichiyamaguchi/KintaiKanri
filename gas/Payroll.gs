@@ -60,7 +60,7 @@ const INSURANCE_RATE_HEADERS = [
   'employment_insurance_rate', 'updated_at', 'updated_by', 'child_support_rate',
 ];
 const PAY_HISTORY_HEADERS = [
-  'staff_id', 'name', 'until_month', 'monthly_salary', 'transportation', 'standard_monthly',
+  'staff_id', 'name', 'until_month', 'monthly_salary', 'transportation', 'standard_monthly', 'employment_enrollment',
   'updated_at', 'updated_by',
 ];
 const TAX_HEADERS = ['staff_id', 'name', 'income_tax', 'resident_tax', 'updated_at', 'year_end_adjustment', 'taxable_amount'];
@@ -183,6 +183,12 @@ function readSheetRows_(name) {
   return sheetToObjects(getSpreadsheet().getSheetByName(name));
 }
 
+/** 予定の始業・終業（'HH:mm'）から { start, end, minutes } を作る。休憩は、打刻のときと同じ法定の休憩とみなす。時刻がなければ null。 */
+function plannedWork_(start, end) {
+  const elapsed = minutesBetween_(start, end);
+  return elapsed > 0 ? { start: start, end: end, minutes: elapsed - computeLegalBreakMinutes_(elapsed) } : null;
+}
+
 /** 適用開始月が対象月以前で、いちばん新しいもの。rows は新しい順。 */
 function pickByMonth_(rows, ym) {
   return rows.find(function (r) { return r.effectiveMonth <= ym; }) || null;
@@ -195,10 +201,12 @@ function loadPayrollSource_(year, month) {
   const staff = readSheetRows_(SHEETS.STAFF_MASTER).filter(function (s) { return s.staff_id; });
   const nameToId = staffIdsByName_(staff);
   const shift = readShiftSheet_(year, month, nameToId);
-  const settings = pickByMonth_(readPayrollSettings_(), ym);
-  const settingsError = settings
-    ? payrollSettingsError_(settings)
-    : '年間休日数などの「給与計算の決まり」が登録されていないため、金額を計算できません（設定）';
+  const attendance = readSheetRows_(attendanceSheetName_(year, month));
+  const saved = readPayrollSettings_();
+  const settings = pickByMonth_(saved.rows, ym);
+  const settingsError = saved.problem || (settings
+    ? withMonth_(payrollSettingsError_(settings), settings)
+    : '年間休日数などの「給与計算の決まり」が登録されていないため、金額を計算できません（設定）');
   return {
     year: year,
     month: month,
@@ -207,9 +215,11 @@ function loadPayrollSource_(year, month) {
     today: todayYmd_(),
     staff: staff,
     // 月初の週は前月から続いているので、週 44 時間の判定に前月の勤怠とシフトも使う
-    attendance: readSheetRows_(attendanceSheetName_(prev[0], prev[1])).concat(readSheetRows_(attendanceSheetName_(year, month))),
+    attendance: readSheetRows_(attendanceSheetName_(prev[0], prev[1])).concat(attendance),
+    monthAttendance: attendance,
     shiftExists: shift.exists,
     shiftSkippedRows: shift.skippedRows,
+    shiftProblems: shift.problems,
     shifts: readShiftSheet_(prev[0], prev[1], nameToId).shifts.filter(function (s) { return s.staffId; }).concat(shift.shifts),
     applications: readSheetRows_(SHEETS.APPLICATIONS),
     leaves: readSheetRows_(SHEETS.PAID_LEAVE),
@@ -233,36 +243,42 @@ function buildWorkDays_(src, staff) {
   const applications = byDate(src.applications, 'date');
   const leaves = byDate(src.leaves, 'leave_date');
   const shifts = {};
+  const shiftMonths = {}; // シフト表に、この人の予定が 1 日でも書いてある月
   src.shifts.forEach(function (s) {
-    if (String(s.staffId) === String(staff.staff_id)) shifts[s.date] = s;
+    if (String(s.staffId) !== String(staff.staff_id)) return;
+    shifts[s.date] = s;
+    shiftMonths[s.date.slice(0, 7)] = true;
   });
   const hired = toYmdString_(staff.hire_date);
   const retired = toYmdString_(staff.retire_date);
 
   const days = [];
-  for (let n = 1 - new Date(src.year, src.month - 1, 1).getDay(); n <= daysInMonth_(src.year, src.month); n++) {
+  const firstWeekday = new Date(src.year, src.month - 1, 1).getDay();
+  for (let n = 1 - firstWeekday; n <= daysInMonth_(src.year, src.month); n++) {
     const d = new Date(src.year, src.month - 1, n);
     const date = Utilities.formatDate(d, scriptTimeZone_(), 'yyyy-MM-dd');
     const rows = attendance[date] || [];
     const shift = shifts[date] || null;
-    const readable = !!shift && !shift.isTentative && !shift.parseError;
-    const elapsed = readable && !shift.isOff ? minutesBetween_(shift.startTime, shift.endTime) : 0;
+    const absentShift = !!shift && !!shift.isAbsence && !shift.isTentative; // 管理者がシフト表に「欠勤」と書いた日
+    const readable = !!shift && !shift.isTentative && !shift.parseError && !shift.isAbsence;
+    const absence = (applications[date] || []).find(function (a) { return a.type === 'absence' && a.status === 'approved'; });
     const leaveStatuses = (leaves[date] || []).map(function (r) { return r.status; });
     days.push(Object.assign(attendanceFacts_(rows[0]), {
       date: date,
       weekday: d.getDay(),
+      week: Math.floor((n - 1 + firstWeekday) / 7), // 日曜から土曜までを 1 つとする週の番号
       inMonth: n >= 1,
       past: date < src.today,
       employed: !(hired && date < hired) && !(retired && date > retired),
       duplicated: rows.length > 1,
       remarks: attendanceEntryFromRow_(rows[0]).remarks.trim(),
       shift: shift,
-      shiftExists: src.shiftExists,
+      shiftExists: !!shiftMonths[date.slice(0, 7)],
       shiftReadable: readable,
-      // 予定の休憩は、打刻のときと同じ法定の休憩とみなす
-      planned: elapsed > 0
-        ? { start: shift.startTime, end: shift.endTime, minutes: elapsed - computeLegalBreakMinutes_(elapsed) }
-        : null,
+      planned: readable && !shift.isOff ? plannedWork_(shift.startTime, shift.endTime) : null,
+      absent: !!absence || absentShift,
+      // 欠勤の日のシフトが書き換えられていても、申請したときの予定は申請に残っている
+      absencePlan: absence ? plannedWork_(formatTimeOnly_(absence.planned_start), formatTimeOnly_(absence.planned_end)) : null,
       applications: applications[date] || [],
       paidLeave: leaveStatuses.indexOf('approved') !== -1,
       paidLeavePending: leaveStatuses.indexOf('pending') !== -1,
@@ -282,8 +298,9 @@ function buildWorkDays_(src, staff) {
  *  - 時間外（通常）: 1 日 8 時間を超えた分 + 週 44 時間を超えた分
  *  - 時間外（1 か月単位の変形労働時間制）: シフトで決めた時間（8 時間・週 44 時間より長い日・週はその時間）を
  *    超えた分 + 月の総枠（44 時間 × 日数 ÷ 7）を超えた分
- *  - 所定: シフトの時間。有給の日は 1 日の所定労働時間。法律の上限（8 時間・週 44 時間、変形なら月の総枠）を
- *    超えるシフトは、上限までを所定とみなす（超えた分は基本給に含まれず、残業になる）
+ *  - 所定: シフトの時間。シフト表に「有給」「欠勤」とだけ書いてある日は 1 日の所定労働時間（欠勤の申請に予定の時刻が
+ *    残っていれば、その時間）。法律の上限（8 時間・週 44 時間、変形なら月の総枠）を超えるシフトは、上限までを
+ *    所定とみなす（超えた分は基本給に含まれず、残業になる）
  * days は buildWorkDays_ の結果（日曜始まり）。
  */
 function classifyWorkDays_(days, dailyMinutes, variableHours) {
@@ -315,7 +332,8 @@ function classifyWorkDays_(days, dailyMinutes, variableHours) {
     weeks[weeks.length - 1].push(d);
   });
   weeks.forEach(function (week) {
-    const planned = week.reduce(function (sum, d) { return sum + (d.planned ? d.planned.minutes : 0); }, 0);
+    // 法定休日労働の日は別に 135% で払うので、週の枠に入れない
+    const planned = week.reduce(function (sum, d) { return sum + (d.planned && !d.legalHoliday ? d.planned.minutes : 0); }, 0);
     addExcess(week, variableHours ? Math.max(Math.floor(weekly * week.length / 7), planned) : weekly);
   });
   const month = days.filter(function (d) { return d.inMonth; });
@@ -323,9 +341,11 @@ function classifyWorkDays_(days, dailyMinutes, variableHours) {
   if (variableHours) addExcess(month, monthly);
 
   days.forEach(function (d) {
+    const absentWork = d.absent && !d.shiftReadable && !d.workMinutes;
+    const plan = d.planned || (absentWork ? d.absencePlan : null);
     if (!d.employed || d.legalHoliday) d.contract = 0;
-    else if (d.paidLeave) d.contract = dailyMinutes;
-    else if (d.planned) d.contract = variableHours ? d.planned.minutes : Math.min(d.planned.minutes, DAILY_LIMIT_MINUTES);
+    else if (plan) d.contract = variableHours ? plan.minutes : Math.min(plan.minutes, DAILY_LIMIT_MINUTES);
+    else if (d.paidLeave || absentWork) d.contract = dailyMinutes;
     // シフトが分からない日は、残業でない時間をすべて所定とみなす
     else d.contract = d.shiftReadable ? 0 : d.workMinutes - d.overtime;
   });
@@ -353,7 +373,7 @@ function classifyWorkDays_(days, dailyMinutes, variableHours) {
  *   notes      出勤簿の備考に出す文
  *   issues     確認が必要なこと
  */
-function judgeWorkDay_(d, dailyMinutes) {
+function judgeWorkDay_(d) {
   const r = { planned: d.contract, extra: 0, inPlan: 0, absence: 0, lateEarly: 0, notes: [], issues: [] };
   const issue = function (level, text, detail) { r.issues.push({ level: level, text: text, detail: detail || '' }); };
   const approved = function (type) {
@@ -382,19 +402,27 @@ function judgeWorkDay_(d, dailyMinutes) {
   }
   if (d.shift && d.shift.isPaidLeave) issue('error', 'シフト表は有給ですが、有給が登録されていません');
 
+  const cell = d.shift ? d.shift.rawCell : '空欄';
   if (!worked) {
-    if (approved('absence')) {
-      r.absence = d.shiftReadable ? r.planned : dailyMinutes;
+    if (d.absent) {
+      r.absence = r.planned;
       r.notes.push('欠勤');
+      if (d.shiftReadable && !d.planned) issue('warning', '欠勤が承認された日が、シフト表では休みになっています（給与から引いていません）', cell);
     } else if (d.planned && d.past && !d.clockIn && !d.clockOut) {
-      issue('error', 'シフトでは出勤の日ですが、出勤の記録も申請もありません');
-    } else if (d.shift && !d.shiftReadable && d.past) {
-      issue('warning', 'シフト表が仮のままか、書き方を読み取れません（欠勤かどうかを確認できません）');
+      issue('error', 'シフトでは出勤の日ですが、出勤の記録も申請もありません（欠勤なら、シフト表に「欠勤」と書いてください）');
+    } else if (d.shiftExists && !d.shiftReadable && d.past) {
+      issue('warning', 'シフト表が空欄か仮のまま、または書き方を読み取れません（欠勤かどうかを確認できません）', cell);
     }
     return r;
   }
 
-  if (approved('absence')) issue('error', '欠勤が承認された日に、出勤の記録があります');
+  if (d.absent) issue('error', '欠勤の日に、出勤の記録があります');
+  else if (d.shiftExists && !d.shiftReadable) {
+    issue('error', 'シフト表の予定を読み取れない日に出勤しています（シフト外勤務の手当を計算できません。シフト表に、予定の時刻か「休」を書いてください）', cell);
+  }
+  if (!d.clockIn && !d.clockOut) {
+    issue('warning', '出勤・退勤の時刻がなく、実労働分だけが入っています（勤怠シートの行を確認してください）', d.workMinutes + '分');
+  }
   const different = d.applications.find(function (a) {
     if (a.status !== 'approved') return false;
     const start = formatTimeOnly_(a.actual_start);
@@ -428,18 +456,26 @@ function judgeWorkDay_(d, dailyMinutes) {
     issue('warning', '残業・シフト外勤務の申請が承認されていません（働いた時間なので、手当は計算に入れています）', overShift + '分');
   }
 
-  if (d.planned && d.clockIn && d.clockOut) {
-    const late = parseHHMMToMinutes_(d.clockIn) - parseHHMMToMinutes_(d.planned.start);
-    const early = minutesBetween_(d.planned.start, d.planned.end) - late - minutesBetween_(d.clockIn, d.clockOut);
-    const minutes = { personal: 0, company: 0 };
-    [['late_arrival', '遅刻', late], ['early_leave', '早退', early]].forEach(function (x) {
-      const application = approved(x[0]);
-      if (x[2] <= 0 || !application) return;
-      r.notes.push(x[1] + x[2] + '分（' + (localizeEnumValue_(application.reason_type) || '理由区分なし') + '）');
-      if (minutes[application.reason_type] !== undefined) minutes[application.reason_type] += x[2];
-    });
+  const timed = d.planned && d.clockIn && d.clockOut;
+  const late = timed ? parseHHMMToMinutes_(d.clockIn) - parseHHMMToMinutes_(d.planned.start) : 0;
+  const early = timed ? minutesBetween_(d.planned.start, d.planned.end) - late - minutesBetween_(d.clockIn, d.clockOut) : 0;
+  const minutes = { personal: 0, company: 0 };
+  [['late_arrival', '遅刻', late], ['early_leave', '早退', early]].forEach(function (x) {
+    const application = approved(x[0]);
+    if (!application) return;
+    if (x[2] <= LATE_EARLY_GRACE_MINUTES) {
+      if (application.reason_type === 'personal') {
+        issue('warning', '承認された遅刻・早退が、シフト表の予定と合いません（給与から引いていません）', x[1]);
+      }
+      return;
+    }
+    r.notes.push(x[1] + x[2] + '分（' + (localizeEnumValue_(application.reason_type) || '理由区分なし') + '）');
+    if (minutes[application.reason_type] !== undefined) minutes[application.reason_type] += x[2];
+  });
+  if (timed) {
     const shortage = Math.max(0, r.planned - d.workMinutes);
-    r.lateEarly = Math.min(minutes.personal, Math.max(0, shortage - minutes.company));
+    const personal = Math.min(minutes.personal, Math.max(0, shortage - minutes.company));
+    r.lateEarly = personal > LATE_EARLY_GRACE_MINUTES ? personal : 0;
     if (r.lateEarly > 0) r.notes.push('控除' + r.lateEarly + '分');
     const unexplained = shortage - minutes.company - r.lateEarly;
     if (unexplained > LATE_EARLY_GRACE_MINUTES) {
@@ -547,7 +583,7 @@ function monthReachingAge_(birthDate, age) {
 }
 
 /**
- * 対象月の月給・交通費・標準報酬月額。あとから変えた分は「給与条件の履歴」に残る古い額を使う。
+ * 対象月の月給・交通費・標準報酬月額・雇用保険。あとから変えた分は「給与条件の履歴」に残る古い額を使う。
  * 履歴を残したときにまだ未登録だった項目は、その後に登録した額を使う。
  */
 function payTermsFor_(history, staff, ym) {
@@ -557,10 +593,12 @@ function payTermsFor_(history, staff, ym) {
     .concat([staff]);
   const withSalary = terms.find(function (t) { return safeNumber_(t.monthly_salary, 0) > 0; }) || staff;
   const withStandard = terms.find(function (t) { return !!t.standard_monthly; });
+  const text = function (value) { return typeof value === 'string' ? value.trim() : (value || ''); };
   return {
     monthlySalary: safeNumber_(withSalary.monthly_salary, 0),
     transportation: safeNumber_(withSalary.transportation, 0),
-    standardMonthly: withStandard ? withStandard.standard_monthly : '',
+    standardMonthly: withStandard ? text(withStandard.standard_monthly) : '',
+    employmentEnrollment: text(withSalary.employment_enrollment), // '未加入' か ''（加入している）
   };
 }
 
@@ -573,12 +611,12 @@ function payrollInputsOf_(src, staffId) {
   const problems = [];
   const taxes = src.taxes.filter(isMine);
   const tax = taxes[0] || {};
-  const taxEntered = isWholeYen_(tax.income_tax) && isWholeYen_(tax.resident_tax)
-    && (!tax.year_end_adjustment || isWholeYen_(tax.year_end_adjustment));
-  if (!taxEntered) problems.push('所得税・住民税が入力されていません');
+  const taxEntered = isYen_(tax.income_tax) && isYen_(tax.resident_tax)
+    && (!tax.year_end_adjustment || Number.isInteger(tax.year_end_adjustment));
+  if (!taxEntered) problems.push('所得税・住民税が入力されていません（0 以上の数字で入れてください）');
   if (taxes.length > 1) problems.push(taxSheetName_(src.year, src.month) + ' に、同じ人の行が 2 行以上あります。税額を入力し直してください');
   const incentives = src.incentives.filter(isMine).map(function (r) {
-    if (!isWholeYen_(r.amount)) problems.push('歩合の金額が、円単位の数字ではありません: ' + r.item_name);
+    if (!isYen_(r.amount)) problems.push('歩合の金額が、円単位の数字ではありません: ' + r.item_name);
     return { name: String(r.item_name || '歩合'), amount: safeNumber_(r.amount, 0) };
   });
   return {
@@ -596,6 +634,61 @@ function payrollInputsOf_(src, staffId) {
   };
 }
 
+/** シフト表の書き方・組み方について、1 人分の確認事項（allDays は classifyWorkDays_ と judgeWorkDay_ を通した日）。 */
+function shiftIssues_(src, allDays) {
+  const issues = [];
+  const warning = function (message) { issues.push({ level: 'warning', message: message }); };
+  const datesOf = function (list) { return list.map(function (d) { return shortDate_(d.date); }).join('、'); };
+  const sumOf = function (list, value) { return list.reduce(function (sum, d) { return sum + value(d); }, 0); };
+  const days = allDays.filter(function (d) { return d.inMonth; });
+  const employed = days.filter(function (d) { return d.employed; });
+  if (src.shiftExists && employed.length && !days.some(function (d) { return d.shiftExists; })) {
+    issues.push({ level: 'error', message: 'シフト表に、予定が 1 日も書かれていません（氏名の列に、予定の時刻か「休」を書いてください）' });
+  }
+  const settings = src.settings;
+  if (!settings) return issues;
+  const planned = employed.filter(function (d) { return d.planned; });
+
+  if (settings.variableHours) {
+    // 上限までに切った後の所定ではなく、シフト表のままの合計と比べる
+    if (sumOf(planned, function (d) { return d.planned.minutes; }) > Math.floor(WEEKLY_HOURS * 60 * employed.length / 7)) {
+      warning('シフトの合計が、変形労働時間制の上限（週 44 時間 × 在籍した日数 ÷ 7）を超えています' + (employed.length < days.length
+        ? '。残業は 1 か月分の上限で判定しているので、月の途中の入社・退職のときの扱いを社会保険労務士に確認してください' : ''));
+    }
+  } else {
+    const worked = planned.filter(function (d) { return d.workMinutes > 0; });
+    const long = worked.filter(function (d) { return d.planned.minutes > DAILY_LIMIT_MINUTES; });
+    if (long.length) {
+      warning('1 日 8 時間を超えるシフトがあります。変形労働時間制が「なし」の設定なので、8 時間を超えた分を残業として計算しています: ' + datesOf(long));
+    }
+    const beyondSetting = worked.filter(function (d) { return d.planned.minutes > settings.dailyMinutes; }).length - long.length;
+    if (beyondSetting > 0) {
+      warning('設定の「1 日の所定労働時間」より長いシフトが ' + beyondSetting + ' 日あります。シフトの時間（8 時間まで）は基本給に含むとして、所定外手当を付けていません');
+    }
+  }
+  if (planned.length && planned.every(function (d) { return d.planned.minutes < settings.dailyMinutes; })) {
+    warning('シフトがすべて、設定の「1 日の所定労働時間」より短い人です。1 時間あたりの賃金はお店全体の決まりで計算しているので、'
+      + '1 日の契約時間が短い人では、手当も控除も少なくなります');
+  }
+  const contract = sumOf(days, function (d) { return d.contract; });
+  if (employed.length === days.length && contract > 0 && contract * 24 < (365 - settings.annualHolidays) * settings.dailyMinutes) {
+    warning('シフトと有給を合わせた予定が、1 か月平均の半分より少ないです。退職日の登録もれや休職がないか確認してください（基本給は満額で計算しています）');
+  }
+  // シフト表に「有給」とだけ書いてある日は、もとの長さが分からず 1 日の所定で数える。そのせいで同じ週（変形なら月）に付いた所定外
+  const groupOf = function (d) { return settings.variableHours ? 0 : d.week; };
+  const leaveGroups = allDays.filter(function (d) {
+    return d.employed && d.paidLeave && !d.planned && (d.inMonth || !settings.variableHours);
+  }).map(groupOf);
+  const pushedOut = planned.filter(function (d) {
+    return d.judged.extra > 0 && d.workMinutes <= d.planned.minutes && leaveGroups.indexOf(groupOf(d)) !== -1;
+  });
+  if (pushedOut.length) {
+    warning('有給の日を 1 日の所定労働時間で数えたため、シフトどおりの勤務に所定外手当が付いています（有給の日のシフトがもともと短かったときは、'
+      + 'シフト表をもとの時刻に戻してください）: ' + datesOf(pushedOut));
+  }
+  return issues;
+}
+
 /** 1 人・1 か月分の給与。金額を出せないときは、slip に時間の集計だけが入る。 */
 function calculatePayroll_(src, staff) {
   const issues = [];
@@ -611,7 +704,8 @@ function calculatePayroll_(src, staff) {
   const allDays = buildWorkDays_(src, staff);
   classifyWorkDays_(allDays, dailyMinutes, variableHours);
   const days = allDays.filter(function (d) { return d.inMonth; });
-  const judged = days.map(function (d) { return judgeWorkDay_(d, dailyMinutes); });
+  allDays.forEach(function (d) { d.judged = judgeWorkDay_(d); });
+  const judged = days.map(function (d) { return d.judged; });
   const time = {
     workDays: countOf(days, function (d) { return d.workMinutes > 0; }),
     paidLeaveDays: countOf(days, function (d) { return d.employed && d.paidLeave; }),
@@ -628,15 +722,34 @@ function calculatePayroll_(src, staff) {
   };
   time.overtime60Minutes = Math.max(0, time.overtimeMinutes - OVERTIME_60H_MINUTES);
 
+  // 月初の週は前の月から続くので、前の月の日の誤りも、残業と法定休日労働の判定に響く
+  const wrongBefore = allDays.filter(function (d) { return !d.inMonth && d.judged.issues.some(isError_); });
+  if (wrongBefore.length) {
+    const prev = previousYearMonth_(src.ym).split('-').map(Number);
+    const report = isPayrollFinalized_(staff.staff_id, prev[0], prev[1]) ? warning : error; // 確定済みの月の勤怠は直せない
+    report('前の月の勤怠に、直すことが残っています（この月の最初の週の、残業の判定に使います）: '
+      + wrongBefore.map(function (d) { return shortDate_(d.date); }).join('、'));
+  }
+
   // --- 計算に必要な登録がそろっているか ---
   const terms = payTermsFor_(src.payHistory, staff, src.ym);
   const hired = toYmdString_(staff.hire_date);
+  const retired = toYmdString_(staff.retire_date);
   const birthDate = toYmdString_(staff.birth_date);
-  const hasSalary = terms.monthlySalary > 0 && isWholeYen_(terms.monthlySalary);
+  const hasSalary = terms.monthlySalary > 0 && isYen_(terms.monthlySalary);
   if (!hasSalary) error('月給が登録されていません（スタッフ管理）');
-  if (staff.transportation && !isWholeYen_(staff.transportation)) error('交通費が、円単位の数字ではありません（スタッフ管理）');
+  if (staff.transportation && !isYen_(staff.transportation)) error('交通費が、円単位の数字ではありません（スタッフ管理）');
+  if (src.payHistory.some(function (h) {
+    return String(h.staff_id) === String(staff.staff_id) && !(formatYearMonthValue_(h.until_month)
+      && [h.monthly_salary, h.transportation].every(function (x) { return x === '' || isYen_(x); }));
+  })) error('「' + SHEETS.PAY_HISTORY + '」シートに、月か金額を読み取れない行があります');
+  if (terms.employmentEnrollment && terms.employmentEnrollment !== NOT_ENROLLED) {
+    error('スタッフマスターの「雇用保険」は、加入していれば空欄、していなければ「' + NOT_ENROLLED + '」にしてください');
+  }
   if (!hired) error('入社日が登録されていません（スタッフ管理）');
-  if (staff.status !== 'active' && !toYmdString_(staff.retire_date)) error('退職日が登録されていません（スタッフ管理）');
+  if (staff.retire_date && !retired) error('退職日を読み取れません（スタッフ管理）');
+  else if (staff.status !== 'active' && !retired) error('退職日が登録されていません（スタッフ管理）');
+  if (birthDate && src.ym < monthReachingAge_(birthDate, 15)) error('生年月日を確認してください（15 歳になっていません）（スタッフ管理）');
 
   // 社会保険料は、月の末日に在籍していれば 1 か月分かかる
   const employedDays = countOf(days, function (d) { return d.employed; });
@@ -664,20 +777,8 @@ function calculatePayroll_(src, staff) {
   const submission = getBestSubmissionRecord_(staff.staff_id, src.ym, src.submissions);
   if (!submission || submission.status === 'draft') warning('出勤簿が提出されていません');
   else if (submission.status !== 'approved') error('出勤簿がまだ承認されていません（申請の承認）');
-  if (!time.workDays && !time.paidLeaveDays) error('出勤も有給も 1 日もありません');
-  const noShift = days.filter(function (d) { return d.employed && d.workMinutes > 0 && !d.shiftReadable; });
-  if (src.shiftExists && noShift.length) {
-    warning('シフト表から予定を読み取れない日の出勤があります（遅刻・早退・シフト外勤務を確認できません）: '
-      + noShift.map(function (d) { return shortDate_(d.date); }).join('、'));
-  }
-  const longShift = days.filter(function (d) { return d.planned && d.workMinutes > 0 && d.planned.minutes > DAILY_LIMIT_MINUTES; });
-  if (!variableHours && longShift.length) {
-    warning('1 日 8 時間を超えるシフトがあります。変形労働時間制が「なし」の設定なので、8 時間を超えた分を残業として計算しています: '
-      + longShift.map(function (d) { return shortDate_(d.date); }).join('、'));
-  }
-  if (variableHours && time.plannedMinutes > Math.floor(WEEKLY_HOURS * 60 * days.length / 7)) {
-    warning('シフトの合計が、変形労働時間制の上限（週 44 時間 × 日数 ÷ 7）を超えています');
-  }
+  if (!time.workDays && !time.paidLeaveDays) error('出勤も有給も 1 日もありません。1 か月働いていない月は、このアプリでは確定できません');
+  issues.push.apply(issues, shiftIssues_(src, allDays));
   if (time.nightMinutes) {
     warning('深夜（22 時〜翌 5 時）の勤務があります。休憩の時刻を記録していないため、深夜手当は休憩を引かずに計算しています');
   }
@@ -686,6 +787,9 @@ function calculatePayroll_(src, staff) {
   const entered = payrollInputsOf_(src, staff.staff_id);
   entered.problems.forEach(error);
   const input = entered.values;
+  if (input.incentive > 0 && time.paidLeaveDays > 0) {
+    warning('歩合がある月に、有給が ' + time.paidLeaveDays + ' 日あります。有給の日の、歩合の分の賃金は計算に入っていません（就業規則か社会保険労務士に確認してください）');
+  }
 
   // --- 金額 ---
   const slip = Object.assign({ staffId: String(staff.staff_id), name: String(staff.name) }, time, {
@@ -695,7 +799,11 @@ function calculatePayroll_(src, staff) {
     if (employedDays < days.length) {
       if (!settings.prorationMethod) error('月の途中の入社・退職ですが、日割りの方法が決まっていません（設定）');
       else if (settings.prorationMethod === 'hours' && !time.plannedMinutes) error('シフトがないため、基本給を日割りできません');
-      else warning('月の途中の入社・退職のため、基本給を日割りしています（交通費は日割りしていません）');
+      else {
+        warning([['入社日', hired, hired > src.ym + '-01'], ['退職日', retired, retired && retired < src.lastDate]]
+          .filter(function (x) { return x[2]; }).map(function (x) { return x[0] + ' ' + shortDate_(x[1]); }).join('・')
+          + ' のため、基本給を日割りしています（交通費は日割りしていません）');
+      }
     }
     Object.assign(slip, calculatePay_(time, {
       monthlySalary: terms.monthlySalary,
@@ -703,11 +811,18 @@ function calculatePayroll_(src, staff) {
       standardMonthly: standardMonthly,
       socialInsured: socialInsured,
       nursing: !!birthDate && src.ym >= monthReachingAge_(birthDate, 40) && src.ym < monthReachingAge_(birthDate, 65),
-      employmentInsured: staff.employment_enrollment !== NOT_ENROLLED,
+      employmentInsured: terms.employmentEnrollment !== NOT_ENROLLED,
       employedDays: employedDays,
     }, settings, src.rates, input, days.length));
-    if (slip.netPay < 0) error('差引支給額がマイナスです');
-    if (typeof entered.taxedAmount === 'number' && entered.taxedAmount !== slip.taxableAmount) {
+    if (slip.netPay < 0) error('差引支給額がマイナスです。このアプリでは確定できないので、社会保険労務士に確認してください');
+    const workedPay = floorYen_(terms.monthlySalary * 12 * (time.plannedMinutes - time.absenceMinutes), (365 - settings.annualHolidays) * dailyMinutes);
+    if (time.absenceMinutes * 2 >= time.plannedMinutes && slip.baseSalary - slip.absenceDeduction < workedPay) {
+      warning('欠勤が半分以上あり、欠勤を引いた後の基本給が、出勤した時間の賃金（' + formatYen_(workedPay)
+        + ' 円）より少なくなっています。払い方を就業規則か社会保険労務士に確認してください');
+    }
+    if (input.entered && typeof entered.taxedAmount !== 'number') {
+      warning('所得税が、今の額（社会保険料を引いた後の額 ' + formatYen_(slip.taxableAmount) + ' 円）で調べたものか分かりません。確認して、税額を保存し直してください');
+    } else if (input.entered && entered.taxedAmount !== slip.taxableAmount) {
       warning('所得税を入力した後に、社会保険料を引いた後の額が ' + formatYen_(entered.taxedAmount) + ' 円から '
         + formatYen_(slip.taxableAmount) + ' 円に変わっています。所得税の額を確認してください');
     }
@@ -755,12 +870,13 @@ function toTableRow_(table, values) {
   return setRowValuesByColumnNames_(table.sheet, 0, table.headers, table.headers.map(function () { return ''; }), values);
 }
 
-/** 条件に合う行があれば上書き、なければ追加する。 */
+/** 条件に合う行があれば上書き、なければ追加する。2 行以上あれば、1 行にまとめる。 */
 function saveTableRow_(table, matches, values) {
   const rows = table.sheet.getDataRange().getValues();
-  const index = rows.findIndex(function (row, i) { return i > 0 && matches(rowToObject_(table.headers, row)); });
-  if (index > 0) setRowValuesByColumnNames_(table.sheet, index + 1, table.headers, rows[index], values);
-  else table.sheet.appendRow(toTableRow_(table, values));
+  const found = rows.map(function (row, i) { return i; }).filter(function (i) { return i > 0 && matches(rowToObject_(table.headers, rows[i])); });
+  if (!found.length) table.sheet.appendRow(toTableRow_(table, values));
+  else setRowValuesByColumnNames_(table.sheet, found[0] + 1, table.headers, rows[found[0]], values);
+  found.slice(1).reverse().forEach(function (i) { table.sheet.deleteRow(i + 1); });
 }
 
 /** 条件に合う行をすべて消す。 */
@@ -771,21 +887,37 @@ function deleteTableRows_(table, matches) {
   }
 }
 
+/**
+ * 適用開始月ごとの表（給与設定・保険料率）を読む。rows は新しい順。
+ * problem は、適用開始月を読めない行や、同じ月の行が 2 つ以上あって、どれを使うか決められないときの説明。
+ */
+function readMonthlyTable_(name, key, toValues) {
+  const rows = readSheetRows_(name).filter(function (r) {
+    return Object.keys(r).some(function (k) { return r[k] !== ''; });
+  }).map(function (r) {
+    return Object.assign({ effectiveMonth: formatYearMonthValue_(r[key]) }, toValues(r));
+  });
+  const months = rows.map(function (r) { return r.effectiveMonth; });
+  const twice = months.find(function (m, i) { return months.indexOf(m) !== i; });
+  const problem = months.indexOf('') !== -1 ? '適用開始月を読み取れない行があります（「2026-04」の形で書いてください）'
+    : (twice ? twice + ' 分からの行が 2 つ以上あります（設定の画面で、その月の分を保存し直すと 1 つになります）' : '');
+  return { rows: newestFirst_(rows.filter(function (r) { return r.effectiveMonth; })), problem: problem && '「' + name + '」シートに、' + problem };
+}
+
 function newestFirst_(rows) {
   return rows.sort(function (a, b) { return a.effectiveMonth < b.effectiveMonth ? 1 : -1; });
 }
 
-/** 「給与設定」シート（新しい順）。 */
+/** 「給与設定」シート。 */
 function readPayrollSettings_() {
-  return newestFirst_(readSheetRows_(SHEETS.PAYROLL_SETTINGS).map(function (r) {
+  return readMonthlyTable_(SHEETS.PAYROLL_SETTINGS, 'effective_month', function (r) {
     return {
-      effectiveMonth: formatYearMonthValue_(r.effective_month),
       annualHolidays: safeNumber_(r.annual_holidays, 0),
       dailyMinutes: safeNumber_(r.daily_work_minutes, 0),
       variableHours: { 'あり': true, 'なし': false }[r.variable_hours],
       prorationMethod: { '暦日数': 'calendar', '所定労働時間': 'hours' }[r.proration_method] || '',
     };
-  }).filter(function (r) { return r.effectiveMonth; }));
+  });
 }
 
 /** 「給与計算の決まり」の誤り。なければ ''。 */
@@ -803,40 +935,41 @@ function payrollSettingsError_(s) {
   return '';
 }
 
-/** 保険料率（新しい順）。同じ月の行がシートにあれば、OFFICIAL_INSURANCE_RATES より優先する。 */
+/** 保険料率。同じ月の行がシートにあれば、OFFICIAL_INSURANCE_RATES より優先する。 */
 function readInsuranceRates_() {
-  const saved = readSheetRows_(SHEETS.INSURANCE_RATES).map(function (r) {
+  const saved = readMonthlyTable_(SHEETS.INSURANCE_RATES, 'effective_date', function (r) {
     return {
-      effectiveMonth: formatYearMonthValue_(r.effective_date),
       health: safeNumber_(r.health_insurance_rate, 0),
       childSupport: safeNumber_(r.child_support_rate, 0),
       nursing: safeNumber_(r.nursing_insurance_rate, 0),
       pension: safeNumber_(r.pension_rate, 0),
       employment: safeNumber_(r.employment_insurance_rate, 0),
     };
-  }).filter(function (r) { return r.effectiveMonth; });
-  const months = saved.map(function (r) { return r.effectiveMonth; });
-  return newestFirst_(saved.concat(OFFICIAL_INSURANCE_RATES.filter(function (r) {
-    return months.indexOf(r.effectiveMonth) === -1;
-  })));
+  });
+  const official = OFFICIAL_INSURANCE_RATES.filter(function (x) {
+    return !saved.rows.some(function (r) { return r.effectiveMonth === x.effectiveMonth; });
+  });
+  return { rows: newestFirst_(saved.rows.concat(official)), problem: saved.problem };
 }
 
 /**
  * 対象月の保険料率。料率は毎年 3 月分（健康保険・介護保険）と 4 月分（雇用保険・支援金）で変わるので、
  * 直近の改定月以降に登録された率がなければ null を返す（古い率のまま計算しないため）。
  */
-function insuranceRatesFor_(ym) {
+function insuranceRatesFor_(rows, ym) {
   const year = Number(ym.slice(0, 4));
   const month = Number(ym.slice(5));
   const revised = month >= 4 ? year + '-04' : (month === 3 ? year + '-03' : (year - 1) + '-04');
-  const rates = pickByMonth_(readInsuranceRates_(), ym);
+  const rates = pickByMonth_(rows, ym);
   return rates && rates.effectiveMonth >= revised ? rates : null;
 }
 
 /** 保険料率の誤り。なければ ''。会社負担分も合わせた率（約 2 倍）の入力や、打ち間違いを防ぐ。 */
 function insuranceRatesError_(rates) {
   const limits = [
-    ['health', '健康保険', 4, 6], ['childSupport', '子ども・子育て支援金', 0, 0.5], ['nursing', '介護保険', 0.5, 1.5],
+    // 支援金は 2026 年 4 月分から
+    ['health', '健康保険', 4, 6], ['childSupport', '子ども・子育て支援金', formatYearMonthValue_(rates.effectiveMonth) < '2026-04' ? 0 : 0.05, 0.5],
+    ['nursing', '介護保険', 0.5, 1.5],
     ['pension', '厚生年金', 9, 9.5], ['employment', '雇用保険', 0.2, 0.8],
   ];
   const wrong = limits.find(function (x) {
@@ -852,10 +985,12 @@ function loadPayrollMonth_(body) {
   const month = Number(body.month);
   if (!(year >= 2020 && year <= 2100 && month >= 1 && month <= 12)) throw new Error('年月が不正です');
   const src = loadPayrollSource_(year, month);
-  const rates = insuranceRatesFor_(src.ym);
-  const ratesError = rates
-    ? insuranceRatesError_(rates)
-    : 'この月の保険料率が登録されていないため、金額を計算できません（設定）';
+  const saved = readInsuranceRates_();
+  const rates = insuranceRatesFor_(saved.rows, src.ym);
+  const ratesError = saved.problem || (rates
+    ? withMonth_(insuranceRatesError_(rates), rates)
+    : 'この月の保険料率が登録されていないため、金額を計算できません（設定）');
+  const salaryRows = readSheetRows_(salarySheetName_(year, month));
   return Object.assign(src, {
     payHistory: readSheetRows_(SHEETS.PAY_HISTORY),
     submissions: readSheetRows_(SHEETS.SUBMISSIONS),
@@ -863,8 +998,14 @@ function loadPayrollMonth_(body) {
     ratesError: ratesError,
     taxes: readSheetRows_(taxSheetName_(year, month)),
     incentives: readSheetRows_(incentiveSheetName_(year, month)),
-    finalized: finalizedRows_(year, month),
+    salaryRows: salaryRows,
+    finalized: salaryRows.filter(isFinalized_),
   });
+}
+
+/** 登録してある決まり・料率の誤りの文に、どの適用開始月の分かを付ける。誤りがなければ ''。 */
+function withMonth_(error, row) {
+  return error && row.effectiveMonth + ' 分からの登録に誤りがあります。' + error;
 }
 
 /** 確定済みの行。なければ undefined。 */
@@ -878,60 +1019,81 @@ function isPayrollFinalized_(staffId, year, month) {
 }
 
 function finalizedRows_(year, month) {
-  return readSheetRows_(salarySheetName_(year, month)).filter(function (r) { return r.status === 'finalized'; });
+  return readSheetRows_(salarySheetName_(year, month)).filter(isFinalized_);
 }
 
-/** その月の給与計算の対象者: 在籍していた人（退職日が未登録の退職者は、勤怠がある月だけ）と、確定済みの人。 */
+function isFinalized_(row) {
+  return row.status === 'finalized';
+}
+
+/**
+ * その月の給与計算の対象者: 在籍していた人と、確定済みの人。
+ * 在籍の期間から外れていても、その月に勤怠がある人は入れる（入社日・退職日か勤怠のどちらかが違うので、確かめてもらう）。
+ */
 function payrollStaff_(src) {
+  const punched = src.monthAttendance.filter(hasAttendance_).filter(function (r) {
+    return formatDateOnly_(r.date).slice(0, 7) === src.ym;
+  }).map(function (r) { return String(r.staff_id); });
   return src.staff.filter(function (s) {
-    if (finalizedRowOf_(src, s.staff_id)) return true;
-    const hired = toYmdString_(s.hire_date);
+    if (finalizedRowOf_(src, s.staff_id) || punched.indexOf(String(s.staff_id)) !== -1) return true;
     const retired = toYmdString_(s.retire_date);
-    if (hired > src.lastDate) return false;
-    if (retired) return retired >= src.ym + '-01';
-    return s.status === 'active' || src.attendance.some(function (a) {
-      return String(a.staff_id) === String(s.staff_id) && formatDateOnly_(a.date).slice(0, 7) === src.ym;
-    });
+    if (toYmdString_(s.hire_date) > src.lastDate) return false;
+    return retired ? retired >= src.ym + '-01' : s.status === 'active';
   });
+}
+
+/** 勤怠の行に、出勤・退勤の時刻か実労働時間が入っているか。 */
+function hasAttendance_(row) {
+  const facts = attendanceFacts_(row);
+  return !!(facts.clockIn || facts.clockOut || facts.workMinutes || facts.timeError);
 }
 
 /** 全員に関わる確認事項。 */
 function payrollMonthIssues_(src) {
   const issues = [];
-  if (src.lastDate >= src.today) issues.push({ level: 'error', message: 'この月はまだ終わっていません。今日までの勤怠での試算です' });
-  if (src.settingsError) issues.push({ level: 'error', message: '給与計算の決まり: ' + src.settingsError });
-  if (src.ratesError) issues.push({ level: 'error', message: '保険料率: ' + src.ratesError });
-  // 歩合はシートに直接入力することもある。だれの分か分からない行を、黙って無視しない
-  const strangers = src.incentives.filter(function (r) {
-    return !src.staff.some(function (s) { return String(s.staff_id) === String(r.staff_id); });
+  const error = function (message) { issues.push({ level: 'error', message: message }); };
+  const warning = function (message) { issues.push({ level: 'warning', message: message }); };
+  const shiftSheet = shiftSheetName(src.year, src.month);
+
+  if (src.lastDate >= src.today) error('この月はまだ終わっていません。今日までの勤怠での試算です');
+  if (src.settingsError) error('給与計算の決まり: ' + src.settingsError);
+  if (src.ratesError) error('保険料率: ' + src.ratesError);
+
+  const ids = src.staff.map(function (s) { return String(s.staff_id); });
+  const sameId = src.staff.filter(function (s, i) { return ids.indexOf(String(s.staff_id)) !== i; });
+  if (sameId.length) {
+    error('スタッフマスターに、同じスタッフIDの行が 2 つ以上あります（使わない行を消してください）: '
+      + sameId.map(function (s) { return s.name || s.staff_id; }).join('、'));
+  }
+  // シートに直接入力したときの間違いで、だれの分か分からない行を、黙って無視しない
+  const lost = src.monthAttendance.filter(function (r) {
+    return hasAttendance_(r) && !(ids.indexOf(String(r.staff_id)) !== -1 && formatDateOnly_(r.date).slice(0, 7) === src.ym);
   });
+  if (lost.length) {
+    error(attendanceSheetName_(src.year, src.month) + ' に、スタッフIDか日付が正しくない行があります（計算に入っていません。直すか、行を消してください）: '
+      + listSome_(lost.map(function (r) { return (r.name || r.staff_id || '氏名なし') + ' ' + (formatDateOnly_(r.date) || '日付なし'); })));
+  }
+  const targets = payrollStaff_(src).map(function (s) { return String(s.staff_id); });
+  const strangers = src.incentives.filter(function (r) { return targets.indexOf(String(r.staff_id)) === -1; });
   if (strangers.length) {
-    issues.push({
-      level: 'error',
-      message: incentiveSheetName_(src.year, src.month) + ' に、スタッフIDが一致しない行があります（IDを直すか、行を消してください）: '
-        + strangers.map(function (r) { return r.name || r.staff_id || r.item_name; }).join('、'),
-    });
+    error(incentiveSheetName_(src.year, src.month) + ' に、この月の給与計算の対象でない人の行があります（スタッフIDを直すか、行を消してください）: '
+      + strangers.map(function (r) { return r.name || r.staff_id || r.item_name; }).join('、'));
   }
-  if (!src.shiftExists) {
-    issues.push({ level: 'warning', message: shiftSheetName(src.year, src.month) + ' がないため、欠勤・遅刻・早退・シフト外勤務を確認できません' });
-  }
+
+  if (!src.shiftExists) error(shiftSheet + ' がないため、欠勤・遅刻・早退・シフト外勤務を確認できません。シフト表を作ってください');
+  src.shiftProblems.forEach(error);
   if (src.shiftSkippedRows) {
-    issues.push({
-      level: 'warning',
-      message: shiftSheetName(src.year, src.month) + ' に、別の月の日付が ' + src.shiftSkippedRows + ' 行あります（使っていません）。A 列の日付を直してください',
-    });
+    warning(shiftSheet + ' に、別の月の日付が ' + src.shiftSkippedRows + ' 行あります（使っていません）。A 列の日付を直してください');
   }
-  const unknown = src.shifts.filter(function (s) { return !s.staffId; }).map(function (s) { return s.staffName; });
-  if (unknown.length) {
-    const names = unknown.filter(function (n, i) { return unknown.indexOf(n) === i; });
-    issues.push({ level: 'warning', message: 'シフト表の名前が、スタッフの氏名と一致しません: ' + names.join('、') });
-  }
+  const unknown = src.shifts.filter(function (s) { return !s.staffId; }).map(function (s) { return s.staffName; })
+    .filter(function (name, i, names) { return names.indexOf(name) === i; });
+  if (unknown.length) warning('シフト表の名前が、スタッフの氏名と一致しません: ' + unknown.join('、'));
   return issues;
 }
 
-/** 円単位の数字か（文字や小数ではないか）。 */
-function isWholeYen_(value) {
-  return typeof value === 'number' && value % 1 === 0;
+/** 円単位の、0 以上の数字か（文字・小数・マイナスではないか）。 */
+function isYen_(value) {
+  return Number.isInteger(value) && value >= 0;
 }
 
 function isError_(issue) {
@@ -964,7 +1126,9 @@ function handleGetPayroll(body) {
     if (!row) return Object.assign(result, { finalized: false });
     const slip = payslipFromRow_(row);
     const now = result.slip;
-    const changed = SALARY_HEADERS.some(function (key) {
+    // 退職した後にまた入社した人は、入社日が新しくなっているので、前に在籍していた月は計算し直せない
+    const rehired = toYmdString_(staff.hire_date) > src.lastDate;
+    const changed = !rehired && SALARY_HEADERS.some(function (key) {
       return typeof row[key] === 'number' && row[key] !== now[camelKey_(key)];
     });
     return Object.assign(result, {
@@ -977,11 +1141,14 @@ function handleGetPayroll(body) {
       }] : [],
     });
   });
+  // 同じ月の分をすでに確定していれば、そのときの支払日にそろえる
+  const lastRow = src.salaryRows[src.salaryRows.length - 1];
   return {
     success: true,
     data: {
       yearMonth: src.ym,
-      payDate: Utilities.formatDate(new Date(src.year, src.month, PAYROLL_PAY_DAY), scriptTimeZone_(), 'yyyy-MM-dd'),
+      payDate: (lastRow && toYmdString_(lastRow.pay_date))
+        || Utilities.formatDate(new Date(src.year, src.month, PAYROLL_PAY_DAY), scriptTimeZone_(), 'yyyy-MM-dd'),
       issues: payrollMonthIssues_(src),
       items: items,
     },
@@ -999,6 +1166,9 @@ function handleFinalizePayroll(body, session) {
     const targets = Array.isArray(body.staff) ? body.staff : [];
     const payDate = toYmdString_(body.payDate);
     if (!targets.length || !payDate) return { success: false, error: '確定する人と支払日を指定してください' };
+    if (payDate < src.ym + '-01' || payDate >= (src.year + 1) + src.ym.slice(4) + '-01') {
+      return { success: false, error: '支払日が、対象の月より前か、1 年以上後になっています。確認してください' };
+    }
     const monthError = payrollMonthIssues_(src).find(isError_);
     if (monthError) return { success: false, error: monthError.message };
 
@@ -1007,7 +1177,9 @@ function handleFinalizePayroll(body, session) {
       const id = String(targets[i].staffId);
       const staff = payrollStaff_(src).find(function (s) { return String(s.staff_id) === id; });
       if (!staff) return { success: false, error: 'この月の給与計算の対象でない人が含まれています' };
-      if (finalizedRowOf_(src, id)) return { success: false, error: staff.name + ' さんは、すでに確定しています' };
+      if (finalizedRowOf_(src, id) || slips.some(function (slip) { return slip.staffId === id; })) {
+        return { success: false, error: staff.name + ' さんは、すでに確定しています' };
+      }
       const result = calculatePayroll_(src, staff);
       const found = result.issues.find(isError_);
       if (found) return { success: false, error: staff.name + ' さんを確定できません。' + found.message };
@@ -1019,7 +1191,7 @@ function handleFinalizePayroll(body, session) {
         payDate: payDate,
         rateMonth: src.rates.effectiveMonth.replace('-', '年') + '月分から',
         finalizedAt: new Date().toISOString(),
-        finalizedBy: session.name,
+        finalizedBy: textCell_(session.name),
         remarks: '',
       }));
     }
@@ -1028,7 +1200,7 @@ function handleFinalizePayroll(body, session) {
     const rows = slips.map(function (slip) {
       const values = {};
       SALARY_HEADERS.forEach(function (key) { values[key] = slip[camelKey_(key)]; });
-      return toTableRow_(table, values);
+      return toTableRow_(table, Object.assign(values, { name: textCell_(slip.name), incentive_detail: textCell_(slip.incentiveDetail) }));
     });
     appendRows_(table.sheet, rows);
     SpreadsheetApp.flush();
@@ -1084,18 +1256,18 @@ function handleSavePayrollInputs(body) {
     }
     const tax = body.incomeTax === undefined ? null : {
       staff_id: staff.staff_id,
-      name: staff.name,
+      name: textCell_(staff.name),
       income_tax: yenInput_(body.incomeTax, '所得税'),
       resident_tax: yenInput_(body.residentTax, '住民税'),
       year_end_adjustment: yenInput_(body.yearEndAdjustment, '年末調整の過不足', true),
       // 税額を調べたときの「社会保険料を引いた後の額」。後で変わったら、所得税の確認を促す
-      taxable_amount: Number(body.taxableAmount) || '',
+      taxable_amount: typeof body.taxableAmount === 'number' ? body.taxableAmount : '',
       updated_at: new Date().toISOString(),
     };
     const incentives = Array.isArray(body.incentives) && body.incentives.map(function (x) {
       const name = String(x.name || '').trim();
       if (!name) throw new Error('歩合の項目名を入力してください');
-      return { staff_id: staff.staff_id, name: staff.name, item_name: name, amount: yenInput_(x.amount, name), remarks: '' };
+      return { staff_id: staff.staff_id, name: textCell_(staff.name), item_name: textCell_(name), amount: yenInput_(x.amount, name), remarks: '' };
     });
 
     // その人の行を入れ替える（シートに 2 行以上あっても、保存した内容だけが残る）
@@ -1114,7 +1286,7 @@ function handleSavePayrollInputs(body) {
 
 /** 設定画面: 給与計算の決まりと保険料率。 */
 function handleGetPayrollSettings() {
-  return { success: true, data: { settings: readPayrollSettings_(), rates: readInsuranceRates_() } };
+  return { success: true, data: { settings: readPayrollSettings_().rows, rates: readInsuranceRates_().rows } };
 }
 
 /** 給与計算の決まりを保存する（同じ適用開始月があれば上書き）。 */
@@ -1167,30 +1339,55 @@ function handleGetPayslip(body, session) {
   return { success: true, data: { slip: row ? payslipFromRow_(row) : null } };
 }
 
+/** 月ごとに変わる給与条件: [シートの列, payTermsFor_ の項目, 読める値か] */
+const PAY_TERM_COLUMNS = [
+  ['monthly_salary', 'monthlySalary', isYen_],
+  ['transportation', 'transportation', isYen_],
+  ['standard_monthly', 'standardMonthly', function (v) { return v === NOT_ENROLLED || STANDARD_MONTHLY_GRADES.indexOf(v) !== -1; }],
+  ['employment_enrollment', 'employmentEnrollment', function (v) { return v === NOT_ENROLLED; }],
+];
+
 /**
- * 月給・交通費・標準報酬月額を fromMonth 分から変えるときに、それまでの額を「給与条件の履歴」に残す。
- * これより前の月を計算するときは、履歴の額が使われる。
- *   staff  変更前のスタッフマスターの行。next: 変更後の { monthlySalary, transportation, standardMonthly }
+ * スタッフマスターの給与条件を変える前に、それまでの内容を「給与条件の履歴」に残す。
+ * これより前の月を計算するときは、履歴の内容が使われる。
+ *   current  変更前のスタッフマスターの行   values  これから書く値   payFromMonth  何月分の給与から変えるか（画面で選ぶ）
+ * 戻り値: 続けられないときの説明。なければ ''
  */
-function recordPayTermsChange_(staff, next, fromMonth, updatedBy) {
-  const until = previousYearMonth_(fromMonth);
-  const before = payTermsFor_(readSheetRows_(SHEETS.PAY_HISTORY), staff, until);
-  const table = openTable_(SHEETS.PAY_HISTORY, PAY_HISTORY_HEADERS);
-  // fromMonth 以降は新しい額になるので、その範囲の履歴は消す
-  deleteTableRows_(table, function (r) {
-    return String(r.staff_id) === String(staff.staff_id) && formatYearMonthValue_(r.until_month) >= until;
+function keepOldPayTerms_(current, values, payFromMonth, updatedBy) {
+  // 読み取れない値（「1万円」など）を直すだけなら、はじめから正しい値だったとみなす
+  const old = Object.assign({}, current);
+  PAY_TERM_COLUMNS.forEach(function (x) {
+    if (values[x[0]] !== undefined && current[x[0]] !== '' && !x[2](current[x[0]])) old[x[0]] = values[x[0]];
   });
-  const same = before.monthlySalary === next.monthlySalary && before.transportation === next.transportation
-    && before.standardMonthly === next.standardMonthly;
-  if (same) return;
-  table.sheet.appendRow(toTableRow_(table, {
-    staff_id: staff.staff_id,
-    name: staff.name,
-    until_month: until,
-    monthly_salary: before.monthlySalary,
-    transportation: before.transportation,
-    standard_monthly: before.standardMonthly,
-    updated_at: new Date().toISOString(),
-    updated_by: updatedBy,
-  }));
+  const now = payTermsFor_([], old, '');
+  const next = payTermsFor_([], Object.assign({}, current, values), '');
+  // 未登録だったものを初めて登録するときは、前の月の計算にも同じ内容を使う
+  const changed = PAY_TERM_COLUMNS.filter(function (x) {
+    return now[x[1]] !== next[x[1]] && (x[1] === 'standardMonthly' ? now.standardMonthly !== '' : now.monthlySalary > 0);
+  });
+  if (!changed.length) return '';
+  const fromMonth = formatYearMonthValue_(payFromMonth);
+  if (!fromMonth) return '月給・交通費・標準報酬月額・雇用保険を、何月分の給与から変えるかを選んでください';
+
+  const until = previousYearMonth_(fromMonth);
+  const table = openTable_(SHEETS.PAY_HISTORY, PAY_HISTORY_HEADERS);
+  const rows = table.sheet.getDataRange().getValues();
+  const history = rows.map(function (row, i) {
+    const values = rowToObject_(table.headers, row);
+    return { index: i, values: values, month: formatYearMonthValue_(values.until_month) };
+  }).filter(function (h) { return h.index > 0 && String(h.values.staff_id) === String(current.staff_id); });
+
+  if (!history.some(function (h) { return h.month === until; })) {
+    const before = payTermsFor_(history.map(function (h) { return h.values; }), old, until);
+    const row = { staff_id: current.staff_id, name: textCell_(current.name), until_month: until, updated_at: new Date().toISOString(), updated_by: textCell_(updatedBy) };
+    PAY_TERM_COLUMNS.forEach(function (x) { row[x[0]] = before[x[1]]; });
+    table.sheet.appendRow(toTableRow_(table, row));
+  }
+  // もっと後の月からの変更が先に登録してあれば、今回変えた項目だけを、そこまでの分にも反映する
+  const newValues = {};
+  changed.forEach(function (x) { newValues[x[0]] = next[x[1]]; });
+  history.filter(function (h) { return h.month > until; }).forEach(function (h) {
+    setRowValuesByColumnNames_(table.sheet, h.index + 1, table.headers, rows[h.index], newValues);
+  });
+  return '';
 }
