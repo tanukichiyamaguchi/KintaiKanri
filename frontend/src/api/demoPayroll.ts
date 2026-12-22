@@ -37,7 +37,7 @@ function sample(
       ...NO_AMOUNTS, ...time, ...amounts,
     },
     finalized: !!item.finalized,
-    issues: item.entered ? [] : [{ level: 'error', message: '所得税・住民税が入力されていません' }],
+    issues: item.entered ? [] : [{ level: 'error', message: '所得税・住民税が入力されていません（0 以上の数字で入れてください）' }],
     inputs: {
       entered: item.entered,
       incomeTax: amounts.incomeTax ?? 0,

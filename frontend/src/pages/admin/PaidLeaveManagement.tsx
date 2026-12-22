@@ -1,9 +1,11 @@
 import { useState, useId, useRef } from 'react';
-import { Check, X, AlertCircle, AlertTriangle, CheckCircle2, ChevronDown, Info } from 'lucide-react';
+import { Check, X, AlertCircle, AlertTriangle, ChevronDown, Info } from 'lucide-react';
 import { paidLeaveApi, localDateKey } from '../../api';
+import { refreshDashboard } from '../../api/dashboardStore';
 import type { PaidLeaveRequest, PaidLeaveLedgerEntry } from '../../types';
 import { useFetch } from '../../hooks/useFetch';
-import { FetchError, Header, Loading, Modal, Spinner } from '../../components/common';
+import { FetchError, Header, Loading, Modal, Notice, Spinner } from '../../components/common';
+import { ResultToast, type ResultMessage } from './ResultToast';
 import { daysBetweenYmd, formatYmdJp, formatYmdSlash, isYmd } from '../../utils/paidLeaveGrant';
 import { formatLocalDateTime } from '../../utils/calculations';
 import { formatMonthDay } from '../../utils/yearMonth';
@@ -26,7 +28,7 @@ const LEDGER_LABELS: Record<PaidLeaveLedgerEntry['kind'], { text: string; pill: 
   adjust: { text: '調整', pill: 'pill-tint' },
 };
 
-type RegisterDraft = { staffId: string; name: string; leaveDate: string; remarks: string; balance: number };
+type RegisterDraft = { staffId: string; name: string; leaveDate: string; remarks: string; balance: number | null };
 
 export function PaidLeaveManagement() {
   const formId = useId();
@@ -40,7 +42,7 @@ export function PaidLeaveManagement() {
     overviewFetch.reload();
     requestsFetch.reload();
   };
-  const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [message, setMessage] = useState<ResultMessage | null>(null);
 
   // 有給の登録
   const [regStaffId, setRegStaffId] = useState('');
@@ -59,38 +61,39 @@ export function PaidLeaveManagement() {
     registerSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
+  // 承認・却下。送っている間は '申請のID|approved' のように入る
+  const [sending, setSending] = useState('');
+  // 押してから一覧を取り直すまで、どの承認・却下も押させない（続けて押して、次の人まで承認しないように）
+  const isBusy = !!sending || !overviewFetch.isFresh || !requestsFetch.isFresh;
+  // この画面で承認・却下を押した申請。行が消えて次の人のボタンが同じ場所に来ないよう、終わった後も同じ行に残す
+  const [reviewed, setReviewed] = useState<ReadonlySet<string>>(new Set());
+
   // 承認済みの取り消し
   const [cancelTarget, setCancelTarget] = useState<PaidLeaveRequest | null>(null);
+  const [cancelError, setCancelError] = useState('');
   const [isCancelling, setIsCancelling] = useState(false);
 
   // 付与の履歴を開いているスタッフ
   const [openLedger, setOpenLedger] = useState<Set<string>>(new Set());
 
-  const handleApprove = async (requestId: string) => {
+  const handleReview = async (request: PaidLeaveRequest, status: 'approved' | 'rejected') => {
+    const label = status === 'approved' ? '承認' : '却下';
+    setSending(`${request.id}|${status}`);
+    setReviewed(prev => new Set(prev).add(request.id));
+    setMessage(null);
     try {
-      const response = await paidLeaveApi.updateStatus(requestId, 'approved');
+      const response = await paidLeaveApi.updateStatus(request.id, status, request.status);
       if (response.success) {
-        setMessage({ type: 'success', text: '有給休暇を承認しました' });
-        reload();
+        setMessage({ type: 'success', text: `有給休暇を${label}しました` });
+        refreshDashboard(true);
       } else {
-        setMessage({ type: 'error', text: response.error || '承認に失敗しました' });
+        setMessage({ type: 'error', text: response.error || `${label}に失敗しました` });
       }
     } catch {
-      setMessage({ type: 'error', text: '承認に失敗しました' });
-    }
-  };
-
-  const handleReject = async (requestId: string) => {
-    try {
-      const response = await paidLeaveApi.updateStatus(requestId, 'rejected');
-      if (response.success) {
-        setMessage({ type: 'success', text: '有給休暇を却下しました' });
-        reload();
-      } else {
-        setMessage({ type: 'error', text: response.error || '却下に失敗しました' });
-      }
-    } catch {
-      setMessage({ type: 'error', text: '却下に失敗しました' });
+      setMessage({ type: 'error', text: `${label}に失敗しました` });
+    } finally {
+      setSending('');
+      reload(); // 失敗したときも取り直す（ほかの画面で変わっているかもしれないため）
     }
   };
 
@@ -125,6 +128,7 @@ export function PaidLeaveManagement() {
         setConfirmDraft(null);
         setRegDate('');
         setRegRemarks('');
+        refreshDashboard(true);
         reload();
       } else {
         setRegisterError(res.error || '登録に失敗しました');
@@ -141,21 +145,22 @@ export function PaidLeaveManagement() {
   const handleCancelConfirm = async () => {
     if (!cancelTarget) return;
     setIsCancelling(true);
+    setCancelError('');
     try {
-      const res = await paidLeaveApi.updateStatus(cancelTarget.id, 'rejected', '管理者が取り消し');
+      const res = await paidLeaveApi.updateStatus(cancelTarget.id, 'rejected', cancelTarget.status, '管理者が取り消し');
       if (res.success) {
-        setMessage({ type: 'success', text: `${cancelTarget.name}さんの${formatYmdJp(cancelTarget.leaveDate)}の有給を取り消しました（残日数が 1 日戻りました）` });
+        const left = res.data?.balance === undefined ? '' : `（残り ${res.data.balance} 日）`;
+        setMessage({ type: 'success', text: `${cancelTarget.name}さんの${formatYmdJp(cancelTarget.leaveDate)}の有給を取り消しました${left}` });
         setCancelTarget(null);
-        reload();
+        refreshDashboard(true);
       } else {
-        setMessage({ type: 'error', text: res.error || '取り消しに失敗しました' });
-        setCancelTarget(null);
+        setCancelError(res.error || '取り消しに失敗しました');
       }
     } catch {
-      setMessage({ type: 'error', text: '取り消しに失敗しました' });
-      setCancelTarget(null);
+      setCancelError('取り消しに失敗しました');
     } finally {
       setIsCancelling(false);
+      reload();
     }
   };
 
@@ -179,8 +184,9 @@ export function PaidLeaveManagement() {
     }
   };
 
-  const pendingRequests = (requests ?? [])
-    .filter(r => r.status === 'pending')
+  const pendingCount = (requests ?? []).filter(r => r.status === 'pending').length;
+  const pendingRows = (requests ?? [])
+    .filter(r => r.status === 'pending' || reviewed.has(r.id))
     .sort((a, b) => (a.leaveDate < b.leaveDate ? -1 : 1));
   const processedRequests = (requests ?? [])
     .filter(r => r.status !== 'pending')
@@ -191,21 +197,8 @@ export function PaidLeaveManagement() {
       <Header title="有給休暇" backTo="/admin/more" backLabel="その他" backMobileOnly />
 
       <main className="page-content">
-        {/* 結果のお知らせ */}
-        {message && (
-          <div
-            className={`callout mt-2 ${message.type === 'success' ? 'callout-success' : 'callout-danger'}`}
-            role={message.type === 'error' ? 'alert' : 'status'}
-          >
-            {message.type === 'success' ? <CheckCircle2 aria-hidden="true" /> : <AlertCircle aria-hidden="true" />}
-            <p className="font-medium break-words">{message.text}</p>
-          </div>
-        )}
-
-        {fetchError && <FetchError error={fetchError} onRetry={reload} className="mt-2" />}
-
         {!overview || !requests ? (
-          !fetchError && (
+          fetchError ? <FetchError error={fetchError} onRetry={reload} className="mt-2" /> : (
             <div className="card mt-2">
               <Loading message="読み込み中..." />
             </div>
@@ -216,39 +209,43 @@ export function PaidLeaveManagement() {
             <section className="section">
               <h2 className="section-header">
                 承認待ち申請
-                {pendingRequests.length > 0 && <span className="tabular">{pendingRequests.length}件</span>}
+                {pendingCount > 0 && !fetchError && <span className="tabular">{pendingCount}件</span>}
               </h2>
               <div className="list-group">
-                {pendingRequests.length === 0 ? (
+                {pendingRows.length === 0 ? (
                   <div className="list-row">
                     <span className="t-body text-label-2">承認待ちの申請はありません</span>
                   </div>
                 ) : (
-                  pendingRequests.map(request => (
+                  pendingRows.map(request => (
                     <div key={request.id} className="list-row">
                       <div className="list-row-title">
                         <p className="t-body truncate">{request.name}</p>
                         <p className="t-footnote text-label-2 tabular">取得希望日: {formatYmdSlash(request.leaveDate)}</p>
                         <p className="t-footnote text-label-2 tabular">申請日: {formatLocalDateTime(request.requestDate).slice(0, 10)}</p>
                       </div>
-                      <div className="flex flex-shrink-0 items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleApprove(request.id)}
-                          className={`btn btn-sm btn-filled ${SMALL_BUTTON_HIT}`}
-                        >
-                          <Check aria-hidden="true" />
-                          承認
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleReject(request.id)}
-                          className={`btn btn-sm btn-danger-tinted ${SMALL_BUTTON_HIT}`}
-                        >
-                          <X aria-hidden="true" />
-                          却下
-                        </button>
-                      </div>
+                      {request.status !== 'pending' ? getStatusBadge(request.status) : (
+                        <div className="flex flex-shrink-0 items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleReview(request, 'approved')}
+                            disabled={isBusy}
+                            className={`btn btn-sm btn-filled ${SMALL_BUTTON_HIT}`}
+                          >
+                            {sending === `${request.id}|approved` ? <Spinner size={15} className="!text-current" /> : <Check aria-hidden="true" />}
+                            承認
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleReview(request, 'rejected')}
+                            disabled={isBusy}
+                            className={`btn btn-sm btn-danger-tinted ${SMALL_BUTTON_HIT}`}
+                          >
+                            {sending === `${request.id}|rejected` ? <Spinner size={15} className="!text-current" /> : <X aria-hidden="true" />}
+                            却下
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ))
                 )}
@@ -270,7 +267,7 @@ export function PaidLeaveManagement() {
                     <option value="">選択してください</option>
                     {overview.map(s => (
                       <option key={s.staffId} value={s.staffId}>
-                        {s.name}（残り {s.balance} 日）
+                        {s.name}（残り {s.balance ?? '-'} 日）
                       </option>
                     ))}
                   </select>
@@ -308,7 +305,7 @@ export function PaidLeaveManagement() {
                 </button>
               </form>
               <p className="section-footer">
-                過去の日や、希望休の提出期限を過ぎた月の有給も登録できます。登録すると残日数から 1 日引かれ、同じ日の希望休は取り消されます。
+                過去の日や、希望休の提出期限を過ぎた月の有給も登録できます。登録すると有給を 1 日使い、同じ日の希望休は取り消されます。
               </p>
             </section>
 
@@ -339,8 +336,8 @@ export function PaidLeaveManagement() {
                               {s.hireDate ? `入社 ${formatYmdSlash(s.hireDate)}` : '入社日が未登録です'}
                             </p>
                           </div>
-                          <p className="flex-shrink-0 font-rounded tabular leading-none" aria-label={`残り ${s.balance} 日`}>
-                            <span className="text-[28px] font-semibold tracking-tight">{s.balance}</span>
+                          <p className="flex-shrink-0 font-rounded tabular leading-none" aria-label={`残り ${s.balance ?? '-'} 日`}>
+                            <span className="text-[28px] font-semibold tracking-tight">{s.balance ?? '-'}</span>
                             <span className="t-subhead ml-0.5 text-label-2">日</span>
                           </p>
                         </div>
@@ -348,7 +345,9 @@ export function PaidLeaveManagement() {
                           <div className="list-row items-start">
                             <AlertTriangle className="mt-0.5 h-5 w-5 flex-shrink-0 text-warning" aria-hidden="true" />
                             <div className="list-row-title">
-                              <p className="t-body">入社日と、有給の付与の記録が合っていません</p>
+                              <p className="t-body">
+                                {s.balance === null ? '有給残日数が数字になっていません' : '入社日と、有給の付与の記録が合っていません'}
+                              </p>
                               <p className="t-footnote text-label-2">
                                 自動の付与を止めています。「スタッフ」の画面でこの人を編集して保存すると、入社日から有給を数え直します。
                               </p>
@@ -511,7 +510,8 @@ export function PaidLeaveManagement() {
                         {request.status === 'approved' && (
                           <button
                             type="button"
-                            onClick={() => setCancelTarget(request)}
+                            onClick={() => { setCancelTarget(request); setCancelError(''); }}
+                            disabled={isBusy}
                             className={`btn btn-sm btn-plain !px-1 !min-h-0 text-danger ${SMALL_BUTTON_HIT}`}
                             aria-label={`${request.name}さんの${formatYmdSlash(request.leaveDate)}の有給を取り消す`}
                           >
@@ -527,6 +527,8 @@ export function PaidLeaveManagement() {
           </>
         )}
       </main>
+
+      <ResultToast message={message} setMessage={setMessage} reloadError={overview && requests && fetchError} onReload={reload} />
 
       {/* 登録の確認 */}
       <Modal isOpen={!!confirmDraft} onClose={() => !isRegistering && setConfirmDraft(null)} title="有給を登録しますか？" size="sm">
@@ -549,7 +551,7 @@ export function PaidLeaveManagement() {
               )}
             </div>
             <p className="t-footnote text-label-2">
-              承認済みの有給として登録し、残日数が {confirmDraft.balance} 日 → {confirmDraft.balance - 1} 日になります。同じ日に希望休がある場合は取り消されます。
+              承認済みの有給として登録します（いまの残日数 {confirmDraft.balance ?? '-'} 日）。同じ日に希望休がある場合は取り消されます。
             </p>
             <div className="grid grid-cols-2 gap-3">
               <button type="button" className="btn btn-gray" onClick={() => setConfirmDraft(null)} disabled={isRegistering}>
@@ -568,9 +570,10 @@ export function PaidLeaveManagement() {
         {cancelTarget && (
           <div className="space-y-4">
             <p className="t-body">
-              {cancelTarget.name}さんの{formatYmdWithWeekday(cancelTarget.leaveDate)}の有給を取り消します。残日数が 1 日戻ります。
+              {cancelTarget.name}さんの{formatYmdWithWeekday(cancelTarget.leaveDate)}の有給を取り消し、使った 1 日を戻します。
             </p>
             <p className="t-footnote text-label-2">登録時に取り消した希望休は元に戻りません。必要な場合は希望シフトの画面などで対応してください。</p>
+            {cancelError && <Notice type="error">{cancelError}</Notice>}
             <div className="grid grid-cols-2 gap-3">
               <button type="button" className="btn btn-gray" onClick={() => setCancelTarget(null)} disabled={isCancelling}>
                 やめる

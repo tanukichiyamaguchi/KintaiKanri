@@ -7,15 +7,17 @@ interface ModalProps {
   title?: string;
   children: ReactNode;
   size?: 'sm' | 'md' | 'lg';
+  /** 保存などの途中か。終わるまで閉じさせない（失敗した理由を、窓の中に出せるように） */
+  busy?: boolean;
 }
 
 /**
  * iOS 風のシート。
  * - iPhone など幅の狭い画面: 画面下からせり上がるシート（上部に取っ手）
  * - 幅の広い画面: 画面中央のダイアログ
- * 背景のタップ・Esc キー・右上の × で閉じる。
+ * 背景のタップ・Esc キー・右上の × で閉じる（busy の間は閉じない）。
  */
-export function Modal({ isOpen, onClose, title, children, size = 'md' }: ModalProps) {
+export function Modal({ isOpen, onClose, title, children, size = 'md', busy = false }: ModalProps) {
   const titleId = useId();
 
   useEffect(() => {
@@ -28,13 +30,13 @@ export function Modal({ isOpen, onClose, title, children, size = 'md' }: ModalPr
   }, [isOpen]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || busy) return;
     const handleEscape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', handleEscape);
     return () => document.removeEventListener('keydown', handleEscape);
-  }, [isOpen, onClose]);
+  }, [isOpen, busy, onClose]);
 
   if (!isOpen) return null;
 
@@ -47,7 +49,7 @@ export function Modal({ isOpen, onClose, title, children, size = 'md' }: ModalPr
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-6">
       {/* 背景 */}
-      <div className="absolute inset-0 bg-black/40 animate-fade-in" onClick={onClose} aria-hidden="true" />
+      <div className="absolute inset-0 bg-black/40 animate-fade-in" onClick={busy ? undefined : onClose} aria-hidden="true" />
 
       {/* シート本体 */}
       <div
@@ -72,7 +74,8 @@ export function Modal({ isOpen, onClose, title, children, size = 'md' }: ModalPr
           <button
             type="button"
             onClick={onClose}
-            className="absolute right-3 top-1/2 grid h-[30px] w-[30px] -translate-y-1/2 place-items-center rounded-full bg-fill text-label-2 active:opacity-60"
+            disabled={busy}
+            className="absolute right-3 top-1/2 grid h-[30px] w-[30px] -translate-y-1/2 place-items-center rounded-full bg-fill text-label-2 active:opacity-60 disabled:opacity-40"
             aria-label="閉じる"
           >
             <X className="h-4 w-4" strokeWidth={2.6} aria-hidden="true" />

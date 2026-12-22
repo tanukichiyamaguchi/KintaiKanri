@@ -111,7 +111,7 @@ export function AttendanceManagement() {
                   const clockOut = extractLocalTimeHHMM(record?.clockOut);
                   return (
                     <Link key={date} to={editLink(date)} className="list-row">
-                      <span className={`w-[4.25rem] flex-shrink-0 t-headline tabular ${dayColor(date)}`}>{formatDayLabel(date)}</span>
+                      <span className={`w-20 flex-shrink-0 whitespace-nowrap t-headline tabular ${dayColor(date)}`}>{formatDayLabel(date)}</span>
                       <span className="list-row-title">
                         {clockIn || clockOut ? (
                           <span className="flex flex-wrap items-baseline gap-x-3 t-subhead tabular">

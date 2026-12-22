@@ -90,7 +90,9 @@ async function networkFirstHtml(req) {
   const cache = await caches.open(CACHE);
   const indexUrl = scopeUrl('index.html');
   try {
-    const res = await withTimeout(fetch(req), HTML_TIMEOUT_MS);
+    // ブラウザに残った古い HTML は、公開の後に消えた古い JS を読みに行って真っ白になるため、毎回サーバーに確かめる
+    // （別の URL への転送は、ここでたどるとページを開けなくなるので、ブラウザに任せる）
+    const res = await withTimeout(fetch(req.url, { cache: 'no-cache', redirect: 'manual' }), HTML_TIMEOUT_MS);
     // 入口の HTML だけ保存する（GitHub Pages の 404.html によるページ移動はそのまま返す）
     if (res.ok && isIndexRequest(req)) cache.put(indexUrl, res.clone());
     return res;

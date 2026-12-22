@@ -8,6 +8,7 @@ import type {
   AttendanceRecord,
   ClockType,
   PaidLeaveRequest,
+  PaidLeaveStatus,
   PaidLeaveBalance,
   PaidLeaveOverviewItem,
   PaidLeaveLedgerEntry,
@@ -21,6 +22,7 @@ import type {
   PayrollSlip,
   BulkAttendanceRow,
   Shift,
+  ShiftRequestSeenPending,
   Application,
   ApplicationType,
   ApplicationStatus,
@@ -30,7 +32,7 @@ import type {
   DashboardSummary,
 } from '../types';
 import { invalidateForMutation } from './cache';
-import { endSession, getSession } from './session';
+import { endSession, getSession, renewToken } from './session';
 import { demoPayroll } from './demoPayroll';
 import { computeWorkMinutes } from '../utils/breakCalculator';
 import {
@@ -76,7 +78,9 @@ const mockStaff: StaffInfo[] = [
   { staffId: 'S003', email: 'yamada@example.com', name: '山田 次郎', status: 'active' },
 ];
 
-const mockStaffDetails: Staff[] = [
+type DemoStaff = Staff & { paidLeaveBalance: number };
+
+const mockStaffDetails: DemoStaff[] = [
   {
     staffId: 'S001',
     email: 'sato@example.com',
@@ -275,6 +279,15 @@ function demoAttendance(staffId: string, year: number, month: number): Attendanc
   return mockBulkAttendance[`${staffId}-${year}-${month}`] ?? generateMockAttendance(staffId, year, month);
 }
 
+// 今日の打刻。サーバーと同じく、日付が変わったら前の日の打刻は使わない
+function demoToday(staffId: string): TodayAttendance {
+  const today = fmtDate(new Date());
+  if (!mockTodayRecords[staffId]?.records.every(r => fmtDate(new Date(r.time)) === today)) {
+    mockTodayRecords[staffId] = { status: 'not_started', records: [] };
+  }
+  return mockTodayRecords[staffId];
+}
+
 // GAS API
 //   - 書き込みと、管理者の操作・給与: POST。ログインの印（token）は本文に入れる（URL に載せると履歴やログに残るため）
 //   - それ以外の読み取り: GET
@@ -434,7 +447,7 @@ async function handleDemoRequest<T>(
 
   if (action === 'staff' && body) {
     const newStaffId = 'S' + String(Date.now()).slice(-6);
-    const newStaff: Staff = {
+    const newStaff: DemoStaff = {
       staffId: newStaffId,
       email: (body.email as string) || '',
       name: body.name as string,
@@ -469,7 +482,7 @@ async function handleDemoRequest<T>(
         };
       }
       if (fields.paidLeaveBalance !== undefined) fields.paidLeaveBalance = Number(fields.paidLeaveBalance);
-      mockStaffDetails[idx] = { ...before, ...fields, staffId } as Staff;
+      mockStaffDetails[idx] = { ...before, ...fields, staffId } as DemoStaff;
       if (payFromMonth) {
         const [y, m] = String(payFromMonth).split('-').map(Number);
         mockStaffDetails[idx].payHistory = [...before.payHistory, {
@@ -477,6 +490,7 @@ async function handleDemoRequest<T>(
           monthlySalary: before.monthlySalary,
           transportation: before.transportation,
           standardMonthly: before.standardMonthly,
+          employmentEnrollment: before.employmentEnrollment,
         }];
       }
       const listIdx = mockStaff.findIndex(s => s.staffId === staffId);
@@ -497,11 +511,7 @@ async function handleDemoRequest<T>(
     const now = new Date();
     const timestamp = now.toISOString();
 
-    if (!mockTodayRecords[staffId]) {
-      mockTodayRecords[staffId] = { status: 'not_started', records: [] };
-    }
-
-    const record = mockTodayRecords[staffId];
+    const record = demoToday(staffId);
     record.records.push({ type, time: timestamp });
 
     switch (type) {
@@ -515,8 +525,7 @@ async function handleDemoRequest<T>(
   // --- Attendance ---
   if (action === 'attendance/today') {
     const staffId = queryParams?.staffId || '';
-    const attendance = mockTodayRecords[staffId] || { status: 'not_started' as const, records: [] };
-    return { success: true, data: attendance as unknown as T };
+    return { success: true, data: demoToday(staffId) as unknown as T };
   }
 
   if (action === 'attendance' && !body) {
@@ -534,10 +543,9 @@ async function handleDemoRequest<T>(
     const history = mockPaidLeaveRequests.filter(r => r.staffId === staffId);
     const balance = staff?.paidLeaveBalance || 0;
     const pending = history.filter(r => r.status === 'pending').length;
-    const nextGrant = staff ? nextPaidLeaveGrant(staff.hireDate, fmtDate(new Date())) : null;
     return {
       success: true,
-      data: { balance, pending, available: balance - pending, nextGrant, notice: demoPaidLeaveNotice(staffId), history } as unknown as T,
+      data: { balance, pending, notice: demoPaidLeaveNotice(staffId), history } as unknown as T,
     };
   }
 
@@ -553,7 +561,7 @@ async function handleDemoRequest<T>(
     const pending = mine.filter(r => r.status === 'pending').length;
     const balance = staff?.paidLeaveBalance || 0;
     if (balance - pending < 1) {
-      return { success: false, error: `有給の残り日数が足りません（残り ${balance} 日${pending ? `・承認待ち ${pending} 日` : ''}）` };
+      return { success: false, error: '有給の日数が足りないため申請できません。管理者に相談してください。' };
     }
     const requestId = 'PL' + Date.now() + Math.random().toString(36).slice(2, 6);
     mockPaidLeaveRequests.push({
@@ -582,15 +590,12 @@ async function handleDemoRequest<T>(
     if (reason !== undefined) req.remarks = reason;
     if (prev === status) return { success: true, data: undefined as unknown as T };
     req.status = status;
+    const change = status === 'approved' ? -1 : prev === 'approved' ? 1 : 0;
+    req.approvedDate = status === 'approved' ? new Date().toISOString() : undefined;
     const staff = mockStaffDetails.find(s => s.staffId === req.staffId);
-    if (status === 'approved') {
-      req.approvedDate = new Date().toISOString();
-      if (staff) staff.paidLeaveBalance -= 1;
-    } else if (prev === 'approved') {
-      req.approvedDate = undefined;
-      if (staff) staff.paidLeaveBalance += 1;
-    }
-    return { success: true, data: undefined as unknown as T };
+    if (!staff || !change) return { success: true, data: undefined as unknown as T };
+    staff.paidLeaveBalance += change;
+    return { success: true, data: { balance: staff.paidLeaveBalance } as unknown as T };
   }
 
   if (action === 'paid-leave/overview') {
@@ -819,10 +824,12 @@ async function handleDemoRequest<T>(
     // 審査待ち(pending)のみブロック。却下(rejected)・取消(cancelled)は解決済みなので通す
     // （GAS handleSubmitMonthly と同じロジック。却下申請での提出デッドロックを防ぐ）
     const blocked = [...latestByKey.values()].filter(a => a.status === 'pending');
-    if (blocked.length > 0) {
+    const waitingLeave = mockPaidLeaveRequests.filter(r => r.staffId === staffId && r.status === 'pending' && r.leaveDate.startsWith(yearMonth));
+    const waiting = blocked.length + waitingLeave.length;
+    if (waiting > 0) {
       return {
         success: false,
-        error: '審査待ちの申請が' + blocked.length + '件あります。管理者の承認後に再度提出してください。'
+        error: '審査待ちの申請が' + waiting + '件あります。管理者の承認後に再度提出してください。'
       };
     }
     const staff = mockStaff.find(s => s.staffId === staffId);
@@ -932,7 +939,11 @@ async function handleDemoRequest<T>(
     ensureDemoShifts(Number(year), Number(month));
     const key = `${year}-${month}`;
     const all = mockShifts[key] || [];
-    const filtered = staffId ? all.filter(s => s.staffId === staffId) : all;
+    // サーバーと同じ: 1 人分のときだけ、有給の申請が承認待ちの日に印を付ける
+    const isLeavePending = (s: Shift) => mockPaidLeaveRequests.some(r => r.staffId === s.staffId && r.leaveDate === s.date && r.status === 'pending');
+    const filtered = staffId
+      ? all.filter(s => s.staffId === staffId).map(s => isLeavePending(s) ? { ...s, paidLeavePending: true } : s)
+      : all;
     return {
       success: true,
       data: { exists: !!mockShifts[key], shifts: filtered } as unknown as T,
@@ -973,6 +984,23 @@ async function handleDemoRequest<T>(
     return { success: true, data: undefined as unknown as T };
   }
 
+  // --- 管理者のホーム ---
+  if (action === 'dashboard/summary') {
+    demoSyncShiftPaidLeave();
+    const summary: DashboardSummary = {
+      staff: mockStaff,
+      today: mockTodayRecords,
+      counts: {
+        pendingApplications: mockApplications.filter(a => a.status === 'pending').length,
+        pendingSubmissions: mockSubmissions.filter(s => s.status === 'submitted').length,
+        pendingPaidLeave: mockPaidLeaveRequests.filter(r => r.status === 'pending').length,
+        pendingShiftRequests: mockShiftRequests.filter(r => r.offDays.some(d => d.status === 'pending')).length,
+        paidLeaveRecount: 0,
+      },
+    };
+    return { success: true, data: summary as unknown as T };
+  }
+
   // --- Shift Requests ---
   if (action === 'shift-requests/submit') {
     const staffId = String(body?.staffId || '');
@@ -992,6 +1020,17 @@ async function handleDemoRequest<T>(
     );
     const existingOffDays = existingIdx !== -1 ? mockShiftRequests[existingIdx].offDays : [];
 
+    // サーバーと同じ: 画面を開いた後に、承認待ちの日が変わっていたら上書きしない
+    const seenPending = body?.seenPending as ShiftRequestSeenPending | undefined;
+    const pendingOff = existingOffDays.filter(d => d.status === 'pending').map(d => d.date);
+    const pendingPaid = mockPaidLeaveRequests
+      .filter(r => r.staffId === staffId && r.status === 'pending' && r.leaveDate.startsWith(`${targetYearMonth}-`))
+      .map(r => r.leaveDate);
+    const isChanged = (before: string[] | undefined, now: string[]) => !!before && [...before].sort().join() !== now.sort().join();
+    if (isChanged(seenPending?.offDays, pendingOff) || isChanged(seenPending?.paidLeave, pendingPaid)) {
+      return { success: false, error: 'この月の希望は、画面を開いた後に変わっています。画面を読み込み直してから、もう一度送信してください' };
+    }
+
     // 有給: サーバー（planPaidLeaveSync_）と同じ確認をしてから反映する
     let paidResult: { added: number; withdrawn: number } | null = null;
     if (paidLeaveDates) {
@@ -1010,7 +1049,7 @@ async function handleDemoRequest<T>(
       const after = [...paidSet].filter(d => !approvedInMonth.has(d)).length;
       const limit = balance - pendingOther;
       if (after > Math.max(limit, pendingInMonth.length)) {
-        return { success: false, error: `有給の残り日数が足りません（残り ${balance} 日${pendingOther ? `・ほかの月の承認待ち ${pendingOther} 日` : ''}。この月に申請できるのは ${Math.max(0, limit)} 日までです）` };
+        return { success: false, error: '有給の日数が足りないため、選んだ日をすべては申請できません。管理者に相談してください。' };
       }
       const activeDates = new Set([...approvedInMonth, ...pendingInMonth.map(r => r.leaveDate)]);
       const toAdd = [...paidSet].filter(d => !activeDates.has(d)).sort();
@@ -1144,7 +1183,7 @@ export const staffApi = {
 
   // paidLeaveBalanceBefore: 画面を開いたときの有給残日数。サーバーの値と違えば（付与・承認で変わっていれば）
   // 上書きせずにエラーにする。有給残日数を変えないときは paidLeaveBalance を送らないこと。
-  // payFromMonth: 月給・交通費・標準報酬月額を、何月分の給与から変えるか（'YYYY-MM'）。
+  // payFromMonth: 月給・交通費・標準報酬月額・雇用保険を、何月分の給与から変えるか（'YYYY-MM'）。
   update: (
     staffId: string,
     data: Partial<Staff> & { password?: string; paidLeaveBalanceBefore?: number; payFromMonth?: string; leaveCheckedFor?: string }
@@ -1179,6 +1218,9 @@ export const attendanceApi = {
     }),
 };
 
+// 承認・却下では、画面に出ていた状態（seenStatus）も送る。ほかの画面で変わっていれば、
+// サーバーは保存せずにエラーにする（知らないうちに変わった内容を、古い画面から承認・却下しないように）。
+
 // Paid leave API
 export const paidLeaveApi = {
   getBalance: (staffId: string): Promise<ApiResponse<PaidLeaveBalance>> =>
@@ -1188,12 +1230,14 @@ export const paidLeaveApi = {
     apiRequest('paid-leave/request', { staffId, leaveDate }),
 
   // reason: 却下理由など（任意）。備考に保存される。
+  // 承認したときと、承認済みを取り消したときは、その後の残日数（balance）が返る
   updateStatus: (
     requestId: string,
     status: 'approved' | 'rejected',
+    seenStatus: PaidLeaveStatus,
     reason?: string
-  ): Promise<ApiResponse<void>> =>
-    apiRequest('paid-leave/update', reason !== undefined ? { requestId, status, reason } : { requestId, status }),
+  ): Promise<ApiResponse<{ balance?: number }>> =>
+    apiRequest('paid-leave/update', { requestId, status, seenStatus, ...(reason !== undefined && { reason }) }),
 
   getAll: (): Promise<ApiResponse<PaidLeaveRequest[]>> =>
     apiRequest('paid-leave/all'),
@@ -1306,11 +1350,11 @@ export const applicationApi = {
       ...(params?.yearMonth ? { yearMonth: params.yearMonth } : {}),
     }),
 
-  approve: (id: string): Promise<ApiResponse<void>> =>
-    apiRequest('applications/approve', { id }),
+  approve: (id: string, seenStatus: ApplicationStatus): Promise<ApiResponse<void>> =>
+    apiRequest('applications/approve', { id, seenStatus }),
 
-  reject: (id: string, rejectionReason: string): Promise<ApiResponse<void>> =>
-    apiRequest('applications/reject', { id, rejectionReason }),
+  reject: (id: string, seenStatus: ApplicationStatus, rejectionReason: string): Promise<ApiResponse<void>> =>
+    apiRequest('applications/reject', { id, seenStatus, rejectionReason }),
 };
 
 // Monthly Submission API
@@ -1334,11 +1378,16 @@ export const submissionApi = {
       ...(params?.status ? { status: params.status } : {}),
     }),
 
-  approve: (staffId: string, yearMonth: string): Promise<ApiResponse<void>> =>
-    apiRequest('submissions/approve', { staffId, yearMonth }),
+  approve: (staffId: string, yearMonth: string, seenStatus: SubmissionStatus): Promise<ApiResponse<void>> =>
+    apiRequest('submissions/approve', { staffId, yearMonth, seenStatus }),
 
-  reject: (staffId: string, yearMonth: string, rejectionReason: string): Promise<ApiResponse<void>> =>
-    apiRequest('submissions/reject', { staffId, yearMonth, rejectionReason }),
+  reject: (
+    staffId: string,
+    yearMonth: string,
+    seenStatus: SubmissionStatus,
+    rejectionReason: string
+  ): Promise<ApiResponse<void>> =>
+    apiRequest('submissions/reject', { staffId, yearMonth, seenStatus, rejectionReason }),
 };
 
 // Shifts API
@@ -1372,11 +1421,13 @@ export const shiftRequestApi = {
   // スタッフが提出。target_year_month は 'YYYY-MM'。offDays は希望休として申請する日のリスト。
   // paidLeaveDates: 同じ月に有給として申請する日（YYYY-MM-DD）。指定すると有給の申請も同時に反映される
   // （新しく選んだ日は承認待ちで追加、外した承認待ちの日は取り下げ）。残日数が足りなければ何も保存されない。
+  // seenPending: 画面が読み込んだときに承認待ちだった日。サーバーの今の内容と違えば何も保存されない。
   submit: (params: {
     staffId: string;
     targetYearMonth: string;
     offDays: import('../types').ShiftRequestOffDay[];
     paidLeaveDates?: string[];
+    seenPending?: ShiftRequestSeenPending;
     remarks?: string;
   }): Promise<ApiResponse<{ id: string; paidLeave?: { added: number; withdrawn: number } | null }>> =>
     apiRequest('shift-requests/submit', params as unknown as Record<string, unknown>),
@@ -1400,6 +1451,7 @@ export const shiftRequestApi = {
     targetYearMonth: string;
     date: string;
     status: 'approved' | 'rejected';
+    seenStatus: import('../types').ShiftRequestDayStatus;
     rejectionReason?: string;
     reviewedBy?: string;
   }): Promise<ApiResponse<void>> =>
@@ -1414,13 +1466,17 @@ export const adminApi = {
   create: (params: { name: string; email: string; password: string }): Promise<ApiResponse<{ adminId: string }>> =>
     apiRequest('admins', params as unknown as Record<string, unknown>),
 
-  update: (params: {
+  update: async (params: {
     adminId: string;
     name?: string;
     email?: string;
     password?: string;
-  }): Promise<ApiResponse<void>> =>
-    apiRequest('admins/update', params as unknown as Record<string, unknown>),
+  }): Promise<ApiResponse<{ token?: string }>> => {
+    const response = await apiRequest<{ token?: string }>('admins/update', params as unknown as Record<string, unknown>);
+    // 自分のパスワードを変えると、それまでの印は使えなくなる。返ってきた新しい印に入れ替えて、そのまま使えるようにする
+    if (response.data?.token) renewToken(response.data.token);
+    return response;
+  },
 
   delete: (adminId: string): Promise<ApiResponse<void>> =>
     apiRequest('admins/delete', { adminId }),

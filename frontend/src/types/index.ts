@@ -10,16 +10,16 @@ export interface Staff {
   transportation: number;
   hireDate: string;
   retireDate: string;
-  paidLeaveBalance: number;
+  paidLeaveBalance: number | null; // シートのセルが数字になっていなければ null
   status: 'active' | 'inactive';
   birthDate: string;
   // 社会保険の標準報酬月額。加入していない人は '未加入'、まだ登録していなければ ''
   standardMonthly: number | typeof NOT_ENROLLED | '';
   // 雇用保険。加入していない人だけ '未加入'
   employmentEnrollment: typeof NOT_ENROLLED | '';
-  // 月給・交通費・標準報酬月額を変えたときの、変える前の額（古い順）
+  // 月給・交通費・標準報酬月額・雇用保険を変えたときの、変える前の内容（古い順）
   payHistory: PayHistoryEntry[];
-  // 有給の付与の記録が、入社日と合っていない（スプレッドシートで入社日を直接書き換えたとき）
+  // 有給の付与の記録が入社日と合っていない（スプレッドシートで入社日を直接書き換えたとき）か、残日数が数字になっていない
   leaveNeedsRecount?: boolean;
 }
 
@@ -31,6 +31,7 @@ export interface PayHistoryEntry {
   monthlySalary: number;
   transportation: number;
   standardMonthly: number | typeof NOT_ENROLLED | '';
+  employmentEnrollment: typeof NOT_ENROLLED | '';
 }
 
 export interface StaffInfo {
@@ -89,6 +90,8 @@ export interface AttendanceRecord {
 export interface TodayAttendance {
   status: WorkStatus;
   records: ClockRecord[];
+  // シートの今日の行。画面では、出勤簿で手で直した休憩を知るためだけに使う（デモには無い）
+  currentRecord?: { break_minutes?: number | string; break_minutes_is_manual?: boolean | string } | null;
 }
 
 // ============================================================
@@ -104,6 +107,8 @@ export interface Shift {
   isOff: boolean;
   // シフト表に「有給」と書かれた日（isOff も true）。残日数は「有給休暇」の登録で減る
   isPaidLeave?: boolean;
+  // 有給の申請が承認待ちの日（shifts/staff-month だけ。シフト表に書いてある日にだけ付く）
+  paidLeavePending?: boolean;
   isTentative: boolean;
   parseError?: string;
   rawCell?: string;
@@ -189,6 +194,13 @@ export interface ShiftRequest {
   submittedAt: string;
 }
 
+// 画面が読み込んだとき、その月で承認待ちだった日。送信のときに一緒に送る。
+// サーバーの今の内容と違えば（別の端末から出した分など）、上書きせずに断られる
+export interface ShiftRequestSeenPending {
+  offDays: string[];    // 希望休（YYYY-MM-DD）
+  paidLeave?: string[]; // 有給（YYYY-MM-DD）。有給の情報を読み込めなかったときは送らない
+}
+
 // ============================================================
 // Monthly submission
 // ============================================================
@@ -240,6 +252,7 @@ export interface DashboardSummary {
     pendingSubmissions: number | null;
     pendingPaidLeave: number | null;
     pendingShiftRequests: number | null;
+    paidLeaveRecount?: number | null; // 有給の数え直しが必要な在籍者の人数（承認待ちではない）
   };
 }
 
@@ -261,10 +274,8 @@ export interface PaidLeaveRequest {
 }
 
 export interface PaidLeaveBalance {
-  balance: number;              // 残日数（承認済みの分は差し引き済み）
+  balance: number;              // 残日数（承認済みの分は差し引き済み）。希望休の画面で選べる日数の判定にだけ使い、画面には出さない
   pending?: number;             // 承認待ちの日数（全期間）
-  available?: number;           // あと何日申請できるか = balance − pending
-  nextGrant?: PaidLeaveNextGrant | null; // 次の付与（入社日が無い場合は null）
   notice?: PaidLeaveNotice | null;       // 年5日のお知らせ（対象でなければ null）
   history: PaidLeaveRequest[];
 }
@@ -303,7 +314,7 @@ export interface PaidLeaveOverviewItem {
   staffId: string;
   name: string;
   hireDate: string;
-  balance: number;
+  balance: number | null;          // シートのセルが数字になっていなければ null
   pending: number;
   available: number;
   nextGrant: PaidLeaveNextGrant | null;
@@ -313,7 +324,7 @@ export interface PaidLeaveOverviewItem {
   shiftPaidLeaveUnregistered?: string[];
   // シフト表から登録した有給なのに、いまのシフト表は有給ではない日
   paidLeaveNotInShift?: string[];
-  // 付与の記録が入社日と合っていないため、自動の付与が止まっている
+  // 付与の記録が入社日と合っていないか、残日数が数字になっていないため、自動の付与が止まっている
   needsRecount?: boolean;
 }
 

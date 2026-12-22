@@ -1,4 +1,4 @@
-import { createContext, useContext, useCallback, useEffect, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, Fragment, useContext, useCallback, useEffect, useSyncExternalStore, type ReactNode } from 'react';
 import type { StaffInfo, AdminInfo, AuthResponse, ApiResponse } from '../types';
 import { authApi } from '../api';
 import {
@@ -53,11 +53,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const session = useSyncExternalStore(subscribeSession, getSession);
   const sessionExpired = useSyncExternalStore(subscribeSession, isSessionExpired);
 
-  // 期限が切れたまま入力を始めないよう、アプリに戻ってきたときに確かめる
+  // 期限が切れたまま入力を始めないよう、管理者がアプリに戻ってきたときに確かめる
   // （閉じるときに確かめると、次に開いたときに理由を知らせられない）
+  // スタッフは確かめない（入力中の出勤簿が消え、翌朝の打刻もできなくなるため）。給与明細はサーバーが期限を確かめる
   useEffect(() => {
     const check = () => {
-      if (document.visibilityState === 'visible') checkSessionExpiry();
+      if (document.visibilityState === 'visible' && getSession()?.isAdmin) checkSessionExpiry();
     };
     document.addEventListener('visibilitychange', check);
     window.addEventListener('focus', check);
@@ -102,7 +103,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   return (
     <AuthContext.Provider value={value}>
-      {children}
+      {/* 使う人が変わったら画面を作り直す（別のタブで違う人がログインしたとき、前の人の入力をその人の分として保存しないように） */}
+      <Fragment key={session?.staff?.staffId ?? session?.admin?.adminId}>{children}</Fragment>
     </AuthContext.Provider>
   );
 }

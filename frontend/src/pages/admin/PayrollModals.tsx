@@ -1,9 +1,9 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { Plus, X } from 'lucide-react';
 import { payrollApi } from '../../api';
-import type { ApiResponse, PayrollItem } from '../../types';
+import type { ApiResponse, PayrollItem, StaffInfo } from '../../types';
 import { Field, Modal, ModalButtons, Notice, Segmented } from '../../components/common';
-import { useSave } from '../../hooks/useSave';
+import type { useSave } from '../../hooks/useSave';
 import { formatCurrency, parseYen } from '../../utils/calculations';
 import { formatDateJp, formatYearMonth, taxYearLabel } from '../../utils/yearMonth';
 
@@ -11,16 +11,18 @@ interface PayrollModalProps {
   item: PayrollItem;
   /** 何月分か 'YYYY-MM' */
   yearMonth: string;
+  /** 保存の状態。保存している間は月を変えさせないので、画面（SalaryManagement）で持つ */
+  saving: ReturnType<typeof useSave>;
   onClose: () => void;
   /** 保存できた。text は画面に出すお知らせ */
   onDone: (text: string) => void;
 }
 
 /** 歩合の入力（項目名と金額。何件でも）。 */
-export function IncentiveModal({ item, yearMonth, onClose, onDone }: PayrollModalProps) {
+export function IncentiveModal({ item, yearMonth, saving, onClose, onDone }: PayrollModalProps) {
   const { slip, inputs } = item;
   const [rows, setRows] = useState(() => [...inputs.incentives.map(x => ({ name: x.name, amount: String(x.amount) })), { name: '', amount: '' }]);
-  const { isSaving, error, setError, save } = useSave();
+  const { isSaving, error, setError, save } = saving;
 
   const update = (index: number, change: Partial<(typeof rows)[number]>) =>
     setRows(prev => prev.map((row, i) => (i === index ? { ...row, ...change } : row)));
@@ -39,11 +41,11 @@ export function IncentiveModal({ item, yearMonth, onClose, onDone }: PayrollModa
     }
     const [year, month] = yearMonth.split('-').map(Number);
     const res = await save(() => payrollApi.saveIncentives(year, month, slip.staffId, inputs, incentives));
-    if (res.success) onDone(`${slip.name}さんの歩合を保存しました`);
+    if (res.success) onDone(`${slip.name}さんの${formatYearMonth(yearMonth)}分の歩合を保存しました`);
   };
 
   return (
-    <Modal isOpen onClose={onClose} title={`${slip.name}さんの歩合`} size="md">
+    <Modal isOpen onClose={onClose} busy={isSaving} title={`${slip.name}さんの歩合`} size="md">
       <form onSubmit={handleSubmit} noValidate>
         <p className="t-footnote text-label-2">
           {formatYearMonth(yearMonth)}分の給与に足す歩合です。残業などの時間に応じた割増は、自動で計算して足します。
@@ -88,15 +90,16 @@ const ADJUSTMENTS = [
 ] as const;
 
 /** 所得税・住民税・年末調整の入力。 */
-export function TaxModal({ item, yearMonth, payDate, onClose, onDone }: PayrollModalProps & { payDate: string }) {
+export function TaxModal({ item, yearMonth, payDate, saving, onClose, onDone }: PayrollModalProps & { payDate: string }) {
   const { slip, inputs } = item;
+  const payMonth = Number(payDate.slice(5, 7));
   const [incomeTax, setIncomeTax] = useState(inputs.entered ? String(inputs.incomeTax) : '');
   const [residentTax, setResidentTax] = useState(inputs.entered ? String(inputs.residentTax) : '');
   const [adjustment, setAdjustment] = useState<(typeof ADJUSTMENTS)[number]['value']>(
     inputs.yearEndAdjustment < 0 ? 'refund' : inputs.yearEndAdjustment > 0 ? 'extra' : 'none'
   );
   const [adjustmentAmount, setAdjustmentAmount] = useState(inputs.yearEndAdjustment ? String(Math.abs(inputs.yearEndAdjustment)) : '');
-  const { isSaving, error, setError, save } = useSave();
+  const { isSaving, error, setError, save } = saving;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -114,11 +117,11 @@ export function TaxModal({ item, yearMonth, payDate, onClose, onDone }: PayrollM
       yearEndAdjustment: adjustment === 'refund' ? -adjusted : adjusted,
       taxableAmount: slip.taxableAmount,
     }));
-    if (res.success) onDone(`${slip.name}さんの税額を保存しました`);
+    if (res.success) onDone(`${slip.name}さんの${formatYearMonth(yearMonth)}分の税額を保存しました`);
   };
 
   return (
-    <Modal isOpen onClose={onClose} title={`${slip.name}さんの税額`} size="md">
+    <Modal isOpen onClose={onClose} busy={isSaving} title={`${slip.name}さんの税額`} size="md">
       <form onSubmit={handleSubmit} noValidate className="space-y-4">
         <div className="tile">
           <p className="t-footnote text-label-2">社会保険料を引いた後の額（課税対象額）</p>
@@ -127,11 +130,17 @@ export function TaxModal({ item, yearMonth, payDate, onClose, onDone }: PayrollM
             支払日が{formatDateJp(payDate)}なので、{taxYearLabel(payDate)}の「給与所得の源泉徴収税額表（月額表）」で、この額の行を調べてください。
             扶養控除等申告書を出している人は「甲」（扶養親族等の数の列）、出していない人は「乙」の税額です。
           </p>
+          <p className="mt-1 t-footnote text-label-2">
+            税金がかからない交通費は、公共交通機関で通う人の上限（月 15 万円）で計算しています。車・自転車で通う人は、距離ごとの上限があるため、税額を調べるときに確かめてください。
+          </p>
         </div>
         <Field label="所得税（円）">
           <input value={incomeTax} onChange={e => setIncomeTax(e.target.value)} inputMode="numeric" className="input tabular" />
         </Field>
-        <Field label="住民税（円）" hint="市区町村の通知書にある、この月に給与から引く額。給与から引いていない人は 0。">
+        <Field
+          label="住民税（円）"
+          hint={`支払日が${payMonth}月なので、市区町村の通知書の「${payMonth}月分」の額。給与から引いていない人は 0。`}
+        >
           <input value={residentTax} onChange={e => setResidentTax(e.target.value)} inputMode="numeric" className="input tabular" />
         </Field>
         <Segmented label="年末調整" options={[...ADJUSTMENTS]} value={adjustment} onChange={setAdjustment} />
@@ -148,22 +157,21 @@ export function TaxModal({ item, yearMonth, payDate, onClose, onDone }: PayrollM
 }
 
 /** 確認してから送る窓。送って成功したら onDone。 */
-function ConfirmModal({ title, submitLabel, danger, request, onClose, onDone, children }: {
+function ConfirmModal({ title, submitLabel, danger, request, saving, onClose, onDone, children }: Pick<PayrollModalProps, 'saving' | 'onClose'> & {
   title: string;
   submitLabel: string;
   danger?: boolean;
   request: () => Promise<ApiResponse<unknown>>;
-  onClose: () => void;
   onDone: () => void;
   children: ReactNode;
 }) {
-  const { isSaving, error, save } = useSave();
+  const { isSaving, error, save } = saving;
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if ((await save(request)).success) onDone();
   };
   return (
-    <Modal isOpen onClose={onClose} title={title} size="md">
+    <Modal isOpen onClose={onClose} busy={isSaving} title={title} size="md">
       <form onSubmit={handleSubmit}>
         {children}
         {error && <Notice type="error" className="mt-4">{error}</Notice>}
@@ -174,19 +182,23 @@ function ConfirmModal({ title, submitLabel, danger, request, onClose, onDone, ch
 }
 
 /** 給与の確定。画面で見た差引支給額を一緒に送り、サーバーの計算と違えば確定されない。 */
-export function FinalizeModal({ items, yearMonth, payDate, onClose, onDone }: Omit<PayrollModalProps, 'item'> & {
+export function FinalizeModal({ items, yearMonth, payDate, staffList, saving, onClose, onDone }: Omit<PayrollModalProps, 'item'> & {
   items: PayrollItem[];
   payDate: string;
+  /** スタッフの一覧（在籍状況を見る）。取得できていなければ undefined */
+  staffList?: StaffInfo[];
 }) {
   const [year, month] = yearMonth.split('-').map(Number);
   const warnings = items.flatMap(({ slip, issues }) => issues.map(issue => `${slip.name}さん: ${issue.message}`));
+  const retired = items.filter(({ slip }) => staffList?.find(s => s.staffId === slip.staffId)?.status === 'inactive');
   return (
     <ConfirmModal
       title={`${formatYearMonth(yearMonth)}分の給与を確定`}
       submitLabel="確定する"
       request={() => payrollApi.finalize(year, month, payDate, items.map(({ slip }) => ({ staffId: slip.staffId, netPay: slip.netPay! })))}
+      saving={saving}
       onClose={onClose}
-      onDone={() => onDone(`${items.length}人の給与を確定しました`)}
+      onDone={() => onDone(`${formatYearMonth(yearMonth)}分の給与を確定しました（${items.length}人）`)}
     >
       <dl className="list-group !shadow-none bg-surface-2">
         {items.map(({ slip }) => (
@@ -208,15 +220,21 @@ export function FinalizeModal({ items, yearMonth, payDate, onClose, onDone }: Om
           </ul>
         </Notice>
       )}
+      {(!staffList || retired.length > 0) && (
+        <Notice type="info" className="mt-3">
+          {staffList ? `${retired.map(({ slip }) => `${slip.name}さん`).join('、')}（退職）: 本人は` : '在籍状況が「退職」の人は、'}
+          ログインできないため、明細は印刷するか PDF に保存して渡してください。
+        </Notice>
+      )}
       <p className="mt-3 t-footnote text-label-2">
-        確定すると、給与明細が本人のマイページに出ます。この月の勤怠と申請は、確定を取り消すまで変更できません。
+        確定すると、{retired.length < items.length && '給与明細が本人のマイページに出ます。'}この月の勤怠と申請は、確定を取り消すまで変更できません。
       </p>
     </ConfirmModal>
   );
 }
 
 /** 確定の取り消し。 */
-export function ReopenModal({ item, yearMonth, onClose, onDone }: PayrollModalProps) {
+export function ReopenModal({ item, yearMonth, saving, onClose, onDone }: PayrollModalProps) {
   const [year, month] = yearMonth.split('-').map(Number);
   const { slip } = item;
   return (
@@ -225,8 +243,9 @@ export function ReopenModal({ item, yearMonth, onClose, onDone }: PayrollModalPr
       submitLabel="取り消す"
       danger
       request={() => payrollApi.reopen(year, month, slip.staffId)}
+      saving={saving}
       onClose={onClose}
-      onDone={() => onDone(`${slip.name}さんの確定を取り消しました`)}
+      onDone={() => onDone(`${slip.name}さんの${formatYearMonth(yearMonth)}分の確定を取り消しました`)}
     >
       <p className="t-body">
         {formatYearMonth(yearMonth)}分の給与明細が本人のマイページから消え、勤怠・申請・税額を直せるようになります。

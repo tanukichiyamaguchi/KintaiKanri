@@ -85,7 +85,7 @@ export function ApplicationModal({
   };
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} title="勤怠申請" size="md">
+    <Modal isOpen={isOpen} onClose={onClose} busy={isSubmitting} title="勤怠申請" size="md">
       <div className="space-y-5 pb-1">
         {/* 対象日 */}
         <div className="flex items-center gap-3">

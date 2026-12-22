@@ -11,6 +11,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { shiftRequestApi, paidLeaveApi } from '../../api';
 import type { ShiftRequest, ShiftRequestOffDay } from '../../types';
 import { FetchError, Header, Loading, Spinner } from '../../components/common';
+import { confirmDiscard, useLeaveGuard } from '../../hooks/useLeaveGuard';
 import {
   shiftRequestDeadline,
   isShiftRequestOpen,
@@ -35,9 +36,14 @@ function formatJpDate(date: string): string {
   return `${Number(date.slice(5, 7))}/${formatDayLabel(date)}`;
 }
 
+function isSameDates(selected: Set<string>, dates: string[]): boolean {
+  return selected.size === dates.length && dates.every(d => selected.has(d));
+}
+
 export function ShiftRequestPage() {
   const navigate = useNavigate();
   const { staff, isAuthenticated } = useAuth();
+  const staffId = staff?.staffId;
 
   const targets = useMemo(() => availableTargetYearMonths(), []);
   const [targetYearMonth, setTargetYearMonth] = useState<string>(targets[0] || '');
@@ -90,12 +96,12 @@ export function ShiftRequestPage() {
   const paidApproved = useMemo(() => new Set(paidState?.approvedDates || []), [paidState]);
 
   const loadForMonth = useCallback(async () => {
-    if (!staff || !targetYearMonth) return;
+    if (!staffId || !targetYearMonth) return;
     const turn = ++loadCount.current;
     setIsLoading(true);
     const [res, paidRes] = await Promise.all([
-      shiftRequestApi.list({ staffId: staff.staffId, targetYearMonth }),
-      paidLeaveApi.getBalance(staff.staffId),
+      shiftRequestApi.list({ staffId, targetYearMonth }),
+      paidLeaveApi.getBalance(staffId),
     ]);
     if (turn !== loadCount.current) return;
     setIsLoading(false);
@@ -118,9 +124,19 @@ export function ShiftRequestPage() {
     setExisting(found);
     setSelectedDates(offSet);
     setRemarks(found?.remarks || '');
-  }, [staff, targetYearMonth]);
+  }, [staffId, targetYearMonth]);
 
   useEffect(() => { loadForMonth(); }, [loadForMonth]);
+
+  // 読み込んだときに承認待ちだった日（送信するときにサーバーが、画面を開いた後に変わっていないかを確かめる）
+  const pendingOff = [...pendingOffDateSet(existing?.offDays)].sort();
+  const pendingPaid = paidState?.pendingDates ?? [];
+  const hasUnsavedChanges = !isLoading && !loadError && !(
+    isSameDates(selectedDates, pendingOff.filter(d => !pendingPaid.includes(d)))
+    && isSameDates(selectedPaid, pendingPaid)
+    && remarks === (existing?.remarks || '')
+  );
+  useLeaveGuard(hasUnsavedChanges);
 
   const paidLimit = paidState?.limitForMonth ?? 0;
   const paidRemainingToPick = Math.max(0, paidLimit - selectedPaid.size);
@@ -128,6 +144,7 @@ export function ShiftRequestPage() {
   const toggleDate = (date: string) => {
     if (lockedDayMap.has(date) || paidApproved.has(date)) return; // 承認済み（希望休・有給）は変更不可
     if (!isOpen || isSubmitting) return;
+    setMessage(null);
 
     if (mode === 'off') {
       if (selectedPaid.has(date)) {
@@ -187,6 +204,7 @@ export function ShiftRequestPage() {
         offDays,
         // 有給の状況を取得できたときだけ送る（取得できていないのに空で送ると承認待ちを取り下げてしまうため）
         ...(paidState ? { paidLeaveDates: Array.from(selectedPaid).sort() } : {}),
+        seenPending: { offDays: pendingOff, ...(paidState ? { paidLeave: pendingPaid } : {}) },
         remarks,
       });
       if (res.success) {
@@ -243,7 +261,11 @@ export function ShiftRequestPage() {
               <select
                 id="shift-request-target-month"
                 value={targetYearMonth}
-                onChange={e => setTargetYearMonth(e.target.value)}
+                onChange={e => {
+                  if (hasUnsavedChanges && !confirmDiscard()) return;
+                  setMessage(null);
+                  setTargetYearMonth(e.target.value);
+                }}
                 className="input !w-auto !min-h-11 !bg-transparent !py-0 !pl-2 text-label-2 tabular"
                 disabled={isSubmitting}
               >
@@ -464,13 +486,20 @@ export function ShiftRequestPage() {
               rows={3}
               className="block w-full min-h-24 resize-y bg-transparent px-4 py-3 t-body outline-none placeholder:text-label-3 disabled:text-label-3"
               placeholder="連絡事項があれば入力してください"
-              disabled={!isOpen || isSubmitting}
+              disabled={!isOpen || isSubmitting || isLoading || !!loadError}
             />
           </div>
         </section>
 
         {/* 送信ボタン */}
         <div className="sticky bottom-[calc(var(--tabbar-height)+var(--safe-bottom))] lg:bottom-0 z-20 -mx-4 mt-6 px-4 py-3 material-bar hairline-top">
+          {/* 上のお知らせは画面の外にあって見えないことがあるので、失敗はここにも出す（読み上げは上のお知らせだけ） */}
+          {message?.type === 'error' && (
+            <div className="callout callout-danger mb-3">
+              <AlertCircle aria-hidden="true" />
+              <p className="font-medium break-words">{message.text}</p>
+            </div>
+          )}
           <button
             type="button"
             onClick={handleSubmit}

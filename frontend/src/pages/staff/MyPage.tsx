@@ -265,7 +265,7 @@ function PaidLeaveModal({ staffId, onClose, onDone }: { staffId: string; onClose
   };
 
   return (
-    <Modal isOpen onClose={onClose} title="有給休暇申請" size="sm">
+    <Modal isOpen onClose={onClose} busy={isSaving} title="有給休暇申請" size="sm">
       <form onSubmit={handleSubmit} noValidate className="space-y-4 pt-2">
         <Field label="取得希望日">
           <input type="date" value={date} onChange={e => setDate(e.target.value)} className="input" min={localDateKey()} />

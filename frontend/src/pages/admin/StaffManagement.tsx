@@ -176,12 +176,13 @@ interface DialogProps {
 function StaffModal({ staff, onClose, onDone }: DialogProps & { staff?: StaffInfo }) {
   const staffId = staff?.staffId;
   const { data, error, reload } = useFetch(useMemo(() => (staffId ? () => staffApi.getDetails(staffId) : null), [staffId]));
+  const saving = useSave();
   return (
-    <Modal isOpen onClose={onClose} title={staff ? 'スタッフ編集' : '新規スタッフ登録'} size="lg">
+    <Modal isOpen onClose={onClose} busy={saving.isSaving} title={staff ? 'スタッフ編集' : '新規スタッフ登録'} size="lg">
       {staff && !data ? (
         error ? <FetchError error={error} onRetry={reload} /> : <Loading message="読み込み中..." />
       ) : (
-        <StaffForm staff={data} onClose={onClose} onDone={onDone} />
+        <StaffForm staff={data} saving={saving} onClose={onClose} onDone={onDone} />
       )}
     </Modal>
   );
@@ -212,17 +213,17 @@ const toFormValues = (staff?: Staff): FormValues => ({
   birthDate: staff?.birthDate ?? '',
   status: staff?.status ?? 'active',
   retireDate: staff?.retireDate ?? '',
-  paidLeaveBalance: String(staff?.paidLeaveBalance ?? 0),
+  paidLeaveBalance: String(staff ? staff.paidLeaveBalance ?? '' : 0), // 数字になっていなければ、空欄にして入れ直してもらう
 });
 
-function StaffForm({ staff, onClose, onDone }: DialogProps & { staff?: Staff }) {
+function StaffForm({ staff, saving, onClose, onDone }: DialogProps & { staff?: Staff; saving: ReturnType<typeof useSave> }) {
   const [initial] = useState(() => toFormValues(staff));
   const [values, setValues] = useState(initial);
   const [password, setPassword] = useState('');
   const [payFromMonth, setPayFromMonth] = useState('');
   // 入社日から数え直した有給の残日数を、保存する前に確かめてもらう
   const [leaveCheck, setLeaveCheck] = useState<{ hireDate: string; message: string; balanceText: string } | null>(null);
-  const { isSaving, error, setError, save } = useSave();
+  const { isSaving, error, setError, save } = saving;
 
   const set = <K extends keyof FormValues>(key: K, value: FormValues[K]) => setValues(prev => ({ ...prev, [key]: value }));
   const isChanged = (key: keyof FormValues) => values[key].trim() !== initial[key];
@@ -235,9 +236,9 @@ function StaffForm({ staff, onClose, onDone }: DialogProps & { staff?: Staff }) 
     }));
     setLeaveCheck(null);
   };
-  // すでに登録してある額を変えるときは、前の月の給与の計算が変わらないよう、何月分から変えるかも決める
+  // すでに登録してある内容を変えるときは、前の月の給与の計算が変わらないよう、何月分から変えるかも決める
   const changesPay = !!staff && (
-    (staff.monthlySalary > 0 && (isChanged('monthlySalary') || isChanged('transportation')))
+    (staff.monthlySalary > 0 && (isChanged('monthlySalary') || isChanged('transportation') || isChanged('employmentEnrollment')))
     || (staff.standardMonthly !== '' && isChanged('standardMonthly'))
   );
 
@@ -246,7 +247,7 @@ function StaffForm({ staff, onClose, onDone }: DialogProps & { staff?: Staff }) 
     if (!values.name.trim() || !values.email.trim()) return setError('氏名とメールアドレスを入力してください');
     if (!staff && passwordProblem(password)) return setError(passwordProblem(password));
     if (!staff && !values.transportation.trim()) return setError('交通費を入力してください（なければ 0）');
-    if (changesPay && !payFromMonth) return setError('変えた額を、何月分の給与から使うかを選んでください');
+    if (changesPay && !payFromMonth) return setError('変えた内容を、何月分の給与から使うかを選んでください');
 
     // 変えた項目だけを送る（ほかの画面で変わった内容を、古い値で上書きしないように）
     const fields: Parameters<typeof staffApi.update>[1] = {};
@@ -261,7 +262,7 @@ function StaffForm({ staff, onClose, onDone }: DialogProps & { staff?: Staff }) 
       if (value === null) return setError(`${numbers[key]}を数字で入力してください`);
       fields[key] = value;
     }
-    if (isChanged('paidLeaveBalance') || leaveCheck) {
+    if (isChanged('paidLeaveBalance') || leaveCheck || (staff?.paidLeaveBalance === null && !values.hireDate)) {
       // 数え直した結果がマイナスのときだけ、その値のまま保存できる
       const text = values.paidLeaveBalance.trim();
       const value = text === leaveCheck?.balanceText ? Number(text) : parseYen(text);
@@ -273,7 +274,7 @@ function StaffForm({ staff, onClose, onDone }: DialogProps & { staff?: Staff }) 
       const value = values.standardMonthly;
       fields.standardMonthly = value === '' || value === NOT_ENROLLED ? value : Number(value);
     }
-    if (staff && fields.paidLeaveBalance !== undefined) fields.paidLeaveBalanceBefore = staff.paidLeaveBalance;
+    if (fields.paidLeaveBalance !== undefined) fields.paidLeaveBalanceBefore = staff?.paidLeaveBalance ?? undefined;
     if (changesPay) fields.payFromMonth = payFromMonth;
     if (staff && Object.keys(fields).length === 0) return onClose();
 
@@ -290,7 +291,10 @@ function StaffForm({ staff, onClose, onDone }: DialogProps & { staff?: Staff }) 
 
   return (
     <form onSubmit={handleSubmit} noValidate className="space-y-4">
-      <Field label="氏名" hint={staff && isChanged('name') && 'シフト表の見出しも、同じ名前に直してください（シフトを名前で読み取っているため）。'}>
+      <Field
+        label="氏名"
+        hint={staff && isChanged('name') && 'シフト表の見出しも、同じ名前に直してください（シフトを名前で読み取っているため）。まだ確定していない過去の月のシフト表の氏名も直してください。古い氏名の出勤簿シートは更新されません。'}
+      >
         <input value={values.name} onChange={e => set('name', e.target.value)} className="input" placeholder="山田 太郎" />
       </Field>
       <Field label="メールアドレス（ログインに使います）">
@@ -322,17 +326,21 @@ function StaffForm({ staff, onClose, onDone }: DialogProps & { staff?: Staff }) 
         onChange={value => set('employmentEnrollment', value)}
       />
       {changesPay && (
-        <Field label="変えた額を、何月分の給与から使うか" hint="それより前の月は、変える前の額で計算します。">
+        <Field
+          label="変えた内容を、何月分の給与から使うか"
+          hint="それより前の月は、変える前の内容で計算します。確定した月の明細は変わりません。その月の確定を取り消して計算し直すか、差額を次の月で精算してください。"
+        >
           <MonthSelect value={payFromMonth} onChange={setPayFromMonth} past={24} future={12} />
         </Field>
       )}
       {!!staff?.payHistory.length && (
         <div className="tile t-footnote tabular">
-          <p className="font-semibold">これまでの額</p>
+          <p className="font-semibold">これまでの内容</p>
           {staff.payHistory.map(h => (
             <p key={h.untilMonth}>
               {formatYearMonth(h.untilMonth)}分まで: 月給 {formatCurrency(h.monthlySalary)}・交通費 {formatCurrency(h.transportation)}・標準報酬月額{' '}
               {typeof h.standardMonthly === 'number' ? formatCurrency(h.standardMonthly) : h.standardMonthly || '未登録'}
+              {h.employmentEnrollment === NOT_ENROLLED && '・雇用保険 未加入'}
             </p>
           ))}
         </div>
@@ -347,17 +355,25 @@ function StaffForm({ staff, onClose, onDone }: DialogProps & { staff?: Staff }) 
         </Field>
       </div>
       {staff?.leaveNeedsRecount && !leaveCheck && (
-        <Notice type="warning">入社日と、有給の付与の記録が合っていません。保存するときに、入社日から有給を数え直します。</Notice>
+        <Notice type="warning">
+          {staff.paidLeaveBalance === null ? '有給残日数が数字になっていません。' : '入社日と、有給の付与の記録が合っていません。'}
+          {values.hireDate ? '保存するときに、入社日から有給を数え直します。' : '下の「有給休暇残日数」に、正しい日数を入れてください。'}
+        </Notice>
       )}
 
       {staff && (
         <>
-          <Segmented
-            label="在籍状況"
-            options={(['active', 'inactive'] as const).map(value => ({ value, label: STATUS_LABEL[value] }))}
-            value={values.status}
-            onChange={value => setLeaveBasis({ status: value })}
-          />
+          <div>
+            <Segmented
+              label="在籍状況"
+              options={(['active', 'inactive'] as const).map(value => ({ value, label: STATUS_LABEL[value] }))}
+              value={values.status}
+              onChange={value => setLeaveBasis({ status: value })}
+            />
+            <p className="mt-1.5 px-1 t-footnote text-label-2">
+              退職する人は、最後の月の給与を確定するまでは「在籍中」のまま、退職日だけを入れてください（「退職」にすると本人がログインできなくなり、有給も登録できません）。
+            </p>
+          </div>
           <Field label="退職日" hint="退職が決まったら、先に入れておけます（最後の月の給与の計算に使います）。勤怠と給与の記録を残すため、スタッフの削除はできません。">
             <input type="date" value={values.retireDate} onChange={e => set('retireDate', e.target.value)} className="input" />
           </Field>
@@ -401,7 +417,7 @@ function PasswordModal({ staff, onClose, onDone }: DialogProps & { staff: StaffI
   };
 
   return (
-    <Modal isOpen onClose={onClose} title="パスワードリセット" size="md">
+    <Modal isOpen onClose={onClose} busy={isSaving} title="パスワードリセット" size="md">
       <form onSubmit={handleSubmit} noValidate className="space-y-4">
         <div className="tile">
           <p className="t-subhead text-label-2">対象スタッフ: <span className="font-semibold text-label">{staff.name}</span></p>
@@ -435,7 +451,7 @@ function AdminModal({ admin, onClose, onDone }: DialogProps & { admin?: AdminInf
   };
 
   return (
-    <Modal isOpen onClose={onClose} title={admin ? '管理者編集' : '新規管理者登録'} size="md">
+    <Modal isOpen onClose={onClose} busy={isSaving} title={admin ? '管理者編集' : '新規管理者登録'} size="md">
       <form onSubmit={handleSubmit} noValidate className="space-y-4">
         <Field label="氏名">
           <input value={name} onChange={e => setName(e.target.value)} className="input" placeholder="管理 太郎" />

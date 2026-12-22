@@ -10,7 +10,8 @@ import { readCache, writeCache, onCacheCleared, localDateKey } from './cache';
  * - ダッシュボード画面と、タブバー / サイドバーの件数バッジが同じデータを使うため、
  *   画面ごとに別々に取得してサーバーへの往復が増えないようにする。
  * - 前回の内容（キャッシュ）があれば、それをすぐ表示してから最新を取得する。
- * - 同時に何度呼ばれても、取得中のリクエストは 1 つにまとめる。
+ * - 同時に何度呼ばれても、取得中のリクエストは 1 つにまとめる
+ *   （取得している間に force で呼ばれたら、終わってからもう一度取り直す。承認した後の件数にするため）。
  */
 
 // 「今日の状態」を翌日に出さないよう、日付ごとに保存する
@@ -35,6 +36,7 @@ let state: DashboardState = {
 };
 const listeners = new Set<() => void>();
 let inflight: Promise<void> | null = null;
+let refreshAgain = false;
 
 function setState(next: Partial<DashboardState>) {
   state = { ...state, ...next };
@@ -43,11 +45,15 @@ function setState(next: Partial<DashboardState>) {
 
 // ログアウト等で保存内容が消されたら、手元の内容も消す
 onCacheCleared(() => {
+  refreshAgain = false;
   setState({ data: undefined, updatedAt: 0, error: null });
 });
 
 export function refreshDashboard(force = false): Promise<void> {
-  if (inflight) return inflight;
+  if (inflight) {
+    refreshAgain ||= force;
+    return inflight;
+  }
   if (state.day !== localDateKey()) {
     // 開いたまま日付が変わったら、前の日の内容は消す
     setState({ data: undefined, day: localDateKey(), updatedAt: 0 });
@@ -71,6 +77,10 @@ export function refreshDashboard(force = false): Promise<void> {
     })
     .finally(() => {
       inflight = null;
+      if (refreshAgain) {
+        refreshAgain = false;
+        refreshDashboard(true);
+      }
     });
   return inflight;
 }

@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
+import { flushSync } from 'react-dom';
 import { useSearchParams } from 'react-router-dom';
 import {
   Save,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useFetch } from '../../hooks/useFetch';
+import { confirmDiscard, useLeaveGuard } from '../../hooks/useLeaveGuard';
 import {
   bulkAttendanceApi,
   staffApi,
@@ -38,6 +40,7 @@ import {
   Loading,
   Modal,
   MonthStepper,
+  Notice,
   StaffSelect,
   ApplicationModal,
   SubmissionStatusBadge,
@@ -49,7 +52,7 @@ import { extractLocalTimeHHMM, formatTimeOfDay } from '../../utils/calculations'
 import { calcElapsedMinutes, computeWorkMinutes, DAILY_STANDARD_MINUTES, getLegalBreakMinutes } from '../../utils/breakCalculator';
 import { detectShiftDiff, APPLICATION_TYPE_LABEL } from '../../utils/shiftDiff';
 import { daysInTargetMonth } from '../../utils/shiftRequest';
-import { dayColor, formatDayLabel, formatYearMonth, yearMonthParam } from '../../utils/yearMonth';
+import { currentYearMonth, dayColor, formatDayLabel, formatYearMonth, yearMonthParam } from '../../utils/yearMonth';
 
 // ---- 日別の行の見た目 ----
 // iPhone: 「日付・シフト」/「出勤・退勤・休憩・実働」/「差異・申請」/「備考」の縦並び。
@@ -160,8 +163,16 @@ function formatMinutes(minutes: number): string {
   return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`;
 }
 
+/** 勤務の予定がある日か（有給の申請が承認待ちの日は、まだ決まっていないので含めない）。 */
+function isWorkDay(shift: Shift | undefined): shift is Shift {
+  return !!shift && !shift.isOff && !shift.paidLeavePending;
+}
+
 function shiftText(shift: Shift): string {
-  const text = shift.isPaidLeave ? '有給' : shift.isOff ? '休' : `${shift.startTime || '?'} - ${shift.endTime || '?'}`;
+  if (shift.paidLeavePending) return '有給（承認待ち）';
+  // 「欠勤」や、時刻として読めない書き方は、シフト表に書いてあるとおりに出す
+  if (!shift.isOff && !(shift.startTime && shift.endTime)) return shift.rawCell || '-';
+  const text = shift.isPaidLeave ? '有給' : shift.isOff ? '休' : `${shift.startTime} - ${shift.endTime}`;
   return `${text}${shift.isTentative ? '(仮)' : ''}`;
 }
 
@@ -173,7 +184,9 @@ function shiftText(shift: Shift): string {
 export function AttendancePage() {
   const { staff, isAdmin } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
-  const ym = yearMonthParam(searchParams.get('ym'));
+  // 月の変わり目に開いたままでも、入力の途中で別の月に変わらないよう、開いたときの月を使い続ける
+  const [openedYm] = useState(() => currentYearMonth());
+  const ym = yearMonthParam(searchParams.get('ym'), openedYm);
   const staffId = (isAdmin ? searchParams.get('staffId') : staff?.staffId) || '';
   const [year, month] = ym.split('-').map(Number);
   const today = localDateKey();
@@ -225,35 +238,18 @@ export function AttendancePage() {
         row,
         shift,
         isChanged: !isSameRow(row, saved),
-        // これから来る日は、まだ欠勤とはいえない
-        diff: diff.kinds.includes('absence') && date >= today ? { ...diff, kinds: [], hasIssue: false } : diff,
+        // これから来る日と、有給の申請が承認待ちの日は、まだ欠勤とはいえない
+        diff: diff.kinds.includes('absence') && (date >= today || shift?.paidLeavePending) ? { ...diff, kinds: [], hasIssue: false } : diff,
         apps: apps.filter(a => a.date === date),
         isMissingTime: !row.clockIn !== !row.clockOut && date < today,
-        isUnfinished: date >= today && !!shift && !shift.isOff && !hasBothTimes(row),
+        isUnfinished: date >= today && isWorkDay(shift) && !hasBothTimes(row),
       };
     });
   }, [data, edits, ym, today]);
 
   const changedDays = days.filter(d => d.isChanged);
   const hasUnsavedChanges = isFresh && changedDays.length > 0;
-
-  // 保存していない入力があるまま画面を離れるときは、確かめる
-  useEffect(() => {
-    if (!hasUnsavedChanges) return;
-    const onLinkClick = (e: MouseEvent) => {
-      if ((e.target as Element).closest?.('a[href]') && !confirmDiscard()) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-    };
-    const onUnload = (e: BeforeUnloadEvent) => e.preventDefault();
-    document.addEventListener('click', onLinkClick, true);
-    window.addEventListener('beforeunload', onUnload);
-    return () => {
-      document.removeEventListener('click', onLinkClick, true);
-      window.removeEventListener('beforeunload', onUnload);
-    };
-  }, [hasUnsavedChanges]);
+  useLeaveGuard(hasUnsavedChanges);
 
   const changeSelection = (next: { ym?: string; staffId?: string }) => {
     if (hasUnsavedChanges && !confirmDiscard()) return;
@@ -274,6 +270,7 @@ export function AttendancePage() {
       d.apps.filter(a => a.status === 'pending').forEach(a => kinds.add(a.type));
       if (d.isMissingTime) reasons.push(`${day}: ${d.row.clockIn ? '退勤' : '出勤'}の時刻を入れてください`);
       if (d.shift?.isPaidLeave && (d.row.clockIn || d.row.clockOut)) reasons.push(`${day}: 有給の日に出勤の記録があります`);
+      if (d.shift?.paidLeavePending) reasons.push(`${day}: 有給の申請が承認待ちです`);
       kinds.forEach(kind => {
         const status = currentApplication(d.apps, kind)?.status;
         const label = APPLICATION_TYPE_LABEL[kind];
@@ -300,13 +297,15 @@ export function AttendancePage() {
     return res.success ? '' : res.error || '保存に失敗しました';
   };
 
-  const handleSave = async () => {
+  const handleSave = async (button: HTMLElement) => {
     setIsSaving(true);
     setMessage(null);
     const count = changedDays.length;
     const error = await saveChanges();
     if (error) {
-      setMessage({ type: 'error', text: error });
+      // お知らせの分だけ下へずれて、末尾のお知らせとボタンがタブに隠れることがあるので、見える位置に戻す
+      flushSync(() => setMessage({ type: 'error', text: error }));
+      button.scrollIntoView({ block: 'center' });
     } else {
       setMessage({ type: 'success', text: `保存しました（${count}日分）` });
       setEditReason('');
@@ -325,10 +324,11 @@ export function AttendancePage() {
     if (res.success) {
       setMessage({ type: 'success', text: `${formatYearMonth(ym)}を提出しました` });
       setSubmissionRemarks('');
+      setShowSubmitModal(false);
     } else {
+      // 窓を閉じると提出できたように見えるので、開いたまま、窓の中に理由を出す
       setMessage({ type: 'error', text: res.error || '提出に失敗しました' });
     }
-    setShowSubmitModal(false);
     if (!saveError) reload();
     setIsSaving(false);
   };
@@ -349,7 +349,7 @@ export function AttendancePage() {
   const totalOvertimeMinutes = days.reduce((sum, d) => sum + Math.max(0, workMinutesOf(d.row) - DAILY_STANDARD_MINUTES), 0);
   const filledCount = days.filter(d => hasBothTimes(d.row)).length;
   // 勤務の予定がある日と、予定がなくても出勤した日
-  const expectedCount = days.filter(d => (d.shift && !d.shift.isOff) || hasBothTimes(d.row)).length;
+  const expectedCount = days.filter(d => isWorkDay(d.shift) || hasBothTimes(d.row)).length;
   const countApps = (status: Application['status']) => days.reduce((n, d) => n + d.apps.filter(a => a.status === status).length, 0);
   const applicationTotal = days.reduce((n, d) => n + d.apps.length, 0);
   const applicationText = `(${countApps('approved')}承認/${countApps('pending')}待)`;
@@ -359,7 +359,7 @@ export function AttendancePage() {
     <div className={`grid gap-3 ${isAdmin ? 'grid-cols-1' : 'grid-cols-2'}`}>
       <button
         type="button"
-        onClick={handleSave}
+        onClick={e => handleSave(e.currentTarget)}
         disabled={!canEdit || !hasUnsavedChanges}
         className={`btn ${isAdmin ? 'btn-filled' : 'btn-gray'}`}
       >
@@ -369,7 +369,7 @@ export function AttendancePage() {
       {!isAdmin && (
         <button
           type="button"
-          onClick={() => setShowSubmitModal(true)}
+          onClick={() => { setMessage(null); setShowSubmitModal(true); }}
           disabled={!canEdit || blockingReasons.length > 0}
           className="btn btn-filled"
           title={blockingReasons[0]}
@@ -488,8 +488,8 @@ export function AttendancePage() {
         {/* 操作（上部） */}
         {data && !isLocked && <div className="mt-4">{actionButtons}</div>}
 
-        {/* 結果のお知らせ */}
-        {message && (
+        {/* 結果のお知らせ（提出の確認の窓が開いている間は、窓の中に出す） */}
+        {message && !showSubmitModal && (
           <div
             className={`callout mt-3 ${message.type === 'success' ? 'callout-success' : 'callout-danger'}`}
             role={message.type === 'error' ? 'alert' : 'status'}
@@ -571,7 +571,7 @@ export function AttendancePage() {
                   ].filter(Boolean);
                   // シフトの時刻で埋めるのは、まだ入っていない欄だけ（打刻した時刻は変えない）
                   const canFillShift = canEdit && date <= today && !hasBothTimes(row)
-                    && !!shift && !shift.isOff && !shift.isTentative && !!shift.startTime && !!shift.endTime;
+                    && isWorkDay(shift) && !shift.isTentative && !!shift.startTime && !!shift.endTime;
                   return (
                     <div
                       key={date}
@@ -592,13 +592,15 @@ export function AttendancePage() {
                           {shift ? (
                             <span
                               className={`pill tabular ${
-                                shift.isTentative
-                                  ? 'text-label-2 ring-1 ring-inset ring-separator'
-                                  : shift.isPaidLeave
-                                    ? 'pill-success'
-                                    : shift.isOff
-                                      ? 'pill-neutral'
-                                      : 'pill-tint'
+                                shift.paidLeavePending
+                                  ? 'pill-warning'
+                                  : shift.isTentative
+                                    ? 'text-label-2 ring-1 ring-inset ring-separator'
+                                    : shift.isPaidLeave
+                                      ? 'pill-success'
+                                      : shift.isOff
+                                        ? 'pill-neutral'
+                                        : 'pill-tint'
                               }`}
                             >
                               {shiftText(shift)}
@@ -768,6 +770,13 @@ export function AttendancePage() {
                     />
                   </label>
                 )}
+                {/* 末尾のボタンを押した人にも失敗が見えるように、ここにも出す（読み上げは上のお知らせだけ） */}
+                {message?.type === 'error' && !showSubmitModal && (
+                  <div className="callout callout-danger mb-4">
+                    <AlertCircle aria-hidden="true" />
+                    <p className="font-medium break-words">{message.text}</p>
+                  </div>
+                )}
                 {actionButtons}
               </div>
             )}
@@ -788,6 +797,7 @@ export function AttendancePage() {
       <Modal
         isOpen={showSubmitModal}
         onClose={() => setShowSubmitModal(false)}
+        busy={isSaving}
         title="月次勤怠を提出する"
         size="md"
       >
@@ -806,6 +816,7 @@ export function AttendancePage() {
               placeholder="管理者への申し送り事項があれば記入"
             />
           </label>
+          {message?.type === 'error' && <Notice type="error" className="mt-4">{message.text}</Notice>}
           <div className="mt-6 grid grid-cols-2 gap-3">
             <button
               type="button"
@@ -829,8 +840,4 @@ export function AttendancePage() {
       </Modal>
     </div>
   );
-}
-
-function confirmDiscard(): boolean {
-  return window.confirm('保存していない入力があります。保存せずに移動しますか？');
 }

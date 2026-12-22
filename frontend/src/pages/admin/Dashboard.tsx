@@ -64,10 +64,11 @@ export function AdminDashboard() {
   const notStartedCount = activeStaff.length - workingCount - finishedCount;
 
   const counts = data?.counts;
+  const recount = counts?.paidLeaveRecount ? `有給の数え直しが必要: ${counts.paidLeaveRecount}人` : '';
   const approvalRows = [
     { to: '/admin/approvals', label: '勤怠の申請', icon: CircleCheckBig, iconBg: 'bg-icon-green', count: counts?.pendingApplications },
     { to: '/admin/approvals', label: '月次の出勤簿', icon: FileCheck2, iconBg: 'bg-icon-blue', count: counts?.pendingSubmissions },
-    { to: '/admin/paid-leave', label: '有給休暇', icon: Palmtree, iconBg: 'bg-icon-teal', count: counts?.pendingPaidLeave },
+    { to: '/admin/paid-leave', label: '有給休暇', icon: Palmtree, iconBg: 'bg-icon-teal', count: counts?.pendingPaidLeave, note: recount },
     { to: '/admin/shift-requests', label: '希望シフト', icon: CalendarHeart, iconBg: 'bg-icon-pink', count: counts?.pendingShiftRequests },
   ];
 
@@ -120,7 +121,10 @@ export function AdminDashboard() {
                   <span className={`row-icon ${row.iconBg}`}>
                     <Icon aria-hidden="true" />
                   </span>
-                  <span className="list-row-title t-body">{row.label}</span>
+                  <span className="list-row-title t-body">
+                    {row.label}
+                    {row.note && <span className="block t-footnote text-warning">{row.note}</span>}
+                  </span>
                   {n === null ? (
                     <span className="t-body text-label-3">–</span>
                   ) : n > 0 ? (

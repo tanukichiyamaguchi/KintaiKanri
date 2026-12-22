@@ -22,6 +22,7 @@ import {
   Header,
   Loading,
   Modal,
+  Notice,
   MonthStepper,
   Spinner,
   ApplicationStatusBadge,
@@ -46,6 +47,9 @@ interface PendingAction {
   application?: Application;
   submission?: MonthlySubmission;
 }
+
+// 差し戻した後、本人がまだ出し直していない月次提出に添える
+const NOT_RESUBMITTED = '本人はまだ出し直していません';
 
 /** '2026-11-04' → '2026/11/4（水）' */
 function formatDateWithDow(ymd: string): string {
@@ -153,18 +157,20 @@ export function AdminApprovalsPage() {
     let res: ApiResponse<void>;
     let done: string;
     if (application) {
-      res = kind === 'approve' ? await applicationApi.approve(application.id) : await applicationApi.reject(application.id, reason);
+      const { id, status } = application;
+      res = kind === 'approve' ? await applicationApi.approve(id, status) : await applicationApi.reject(id, status, reason);
       done = kind === 'approve' ? '申請を承認しました' : '申請を却下しました';
     } else {
-      const { staffId, yearMonth } = submission!;
-      res = kind === 'approve' ? await submissionApi.approve(staffId, yearMonth) : await submissionApi.reject(staffId, yearMonth, reason);
+      const { staffId, yearMonth, status } = submission!;
+      res = kind === 'approve' ? await submissionApi.approve(staffId, yearMonth, status) : await submissionApi.reject(staffId, yearMonth, status, reason);
       done = kind === 'approve' ? '月次提出を確定しました' : '月次提出を差し戻しました';
     }
+    // 失敗したときも取り直す（ほかの画面で変わっているかもしれないため）
+    (application ? applicationList : submissionList).reload();
     if (res.success) {
       setMessage({ type: 'success', text: done });
       // 下のタブの「承認」の件数（バッジ）もすぐに更新する
       refreshDashboard(true);
-      (application ? applicationList : submissionList).reload();
       setPendingAction(null);
     } else {
       setActionError(res.error || '処理に失敗しました');
@@ -308,6 +314,7 @@ export function AdminApprovalsPage() {
                 {formatYearMonth(sub.yearMonth)}
               </span>
               <SubmissionStatusBadge status={sub.status} />
+              {sub.status === 'rejected' && <span className="t-footnote text-label-2">{NOT_RESUBMITTED}</span>}
             </div>
           </div>
 
@@ -348,11 +355,11 @@ export function AdminApprovalsPage() {
           </Link>
 
           <div className="ml-auto flex gap-2 empty:hidden">
-            {sub.status === 'submitted' && (
+            {(sub.status === 'submitted' || sub.status === 'rejected') && (
               <button
                 type="button"
                 onClick={() => openAction({ kind: 'approve', submission: sub })}
-                className={`btn btn-sm btn-filled ${SMALL_BUTTON_HIT}`}
+                className={`btn btn-sm ${sub.status === 'submitted' ? 'btn-filled' : 'btn-gray'} ${SMALL_BUTTON_HIT}`}
               >
                 <Check aria-hidden="true" />
                 確定
@@ -373,6 +380,9 @@ export function AdminApprovalsPage() {
       </div>
   );
 
+  /** 1 つの区分の件数。取得できていない間と、取得に失敗したときは出さない（0 件と間違えないように）。 */
+  const countOf = (list: { data?: unknown; error?: string }, items: unknown[]) => (list.data && !list.error ? `${items.length}件` : '');
+
   /** 1 つの区分の一覧。取得できていない間は「ありません」と出さない。 */
   const renderList = <T,>(list: { data?: T[]; error?: string }, items: T[], card: (item: T) => React.ReactNode, emptyText: string) => (
     <div className="list-group">
@@ -380,7 +390,7 @@ export function AdminApprovalsPage() {
         items.map(card)
       ) : (
         <div className="list-row justify-center py-6 text-center">
-          {list.data ? <p className="t-subhead text-label-2">{emptyText}</p> : list.error ? '-' : <Loading />}
+          {list.error ? '-' : list.data ? <p className="t-subhead text-label-2">{emptyText}</p> : <Loading />}
         </div>
       )}
     </div>
@@ -447,7 +457,7 @@ export function AdminApprovalsPage() {
             className="segmented-item flex items-center justify-center gap-1.5"
           >
             申請一覧
-            {pendingApps.length > 0 && activeTab !== 'applications' && (
+            {pendingApps.length > 0 && !applicationList.error && activeTab !== 'applications' && (
               <span className="count-badge">{pendingApps.length}</span>
             )}
           </button>
@@ -459,7 +469,7 @@ export function AdminApprovalsPage() {
             className="segmented-item flex items-center justify-center gap-1.5"
           >
             月次提出
-            {submittedSubs.length > 0 && activeTab !== 'submissions' && (
+            {submittedSubs.length > 0 && !submissionList.error && activeTab !== 'submissions' && (
               <span className="count-badge">{submittedSubs.length}</span>
             )}
           </button>
@@ -609,7 +619,7 @@ export function AdminApprovalsPage() {
             <section className="section">
               <h2 className="section-header">
                 承認待ち
-                <span className="tabular">{pendingApps.length}件</span>
+                <span className="tabular">{countOf(applicationList, pendingApps)}</span>
               </h2>
               {renderList(applicationList, pendingApps, renderApplicationCard, '承認待ちの申請はありません')}
             </section>
@@ -617,7 +627,7 @@ export function AdminApprovalsPage() {
             <section className="section">
               <h2 className="section-header">
                 処理済み
-                <span className="tabular">{processedApps.length}件</span>
+                <span className="tabular">{countOf(applicationList, processedApps)}</span>
               </h2>
               {renderList(applicationList, processedApps, renderApplicationCard, '処理済みの申請はありません')}
             </section>
@@ -630,7 +640,7 @@ export function AdminApprovalsPage() {
             <section className="section">
               <h2 className="section-header">
                 <span>確認待ち（全期間）</span>
-                <span className="flex-shrink-0 tabular">{submittedSubs.length}件</span>
+                <span className="flex-shrink-0 tabular">{countOf(submissionList, submittedSubs)}</span>
               </h2>
               {renderList(submissionList, submittedSubs, renderSubmissionCard, '確認待ちの月次提出はありません')}
             </section>
@@ -638,7 +648,7 @@ export function AdminApprovalsPage() {
             <section className="section">
               <h2 className="section-header">
                 <span>未提出（直近3か月で勤務した方）</span>
-                <span className="flex-shrink-0 tabular">{draftSubs.length}件</span>
+                <span className="flex-shrink-0 tabular">{countOf(submissionList, draftSubs)}</span>
               </h2>
               {renderList(submissionList, draftSubs, renderSubmissionCard, '未提出の方はいません')}
             </section>
@@ -648,7 +658,7 @@ export function AdminApprovalsPage() {
                 <span className="min-w-0 tabular">
                   処理済み（{rangeMode === 'all' ? '全期間' : rangeMode === 'month' ? formatYearMonth(filterYm) : `${rangeFrom} 〜 ${rangeTo}`}）
                 </span>
-                <span className="flex-shrink-0 tabular">{processedSubs.length}件</span>
+                <span className="flex-shrink-0 tabular">{countOf(submissionList, processedSubs)}</span>
               </h2>
               {renderList(submissionList, processedSubs, renderSubmissionCard, '処理済みの月次提出はありません')}
             </section>
@@ -669,6 +679,9 @@ export function AdminApprovalsPage() {
               </p>
             </div>
 
+            {modalIsApprove && pendingAction.submission?.status === 'rejected' && (
+              <Notice type="warning">{NOT_RESUBMITTED}。出勤簿の内容を確かめてから確定してください。</Notice>
+            )}
             {modalIsApprove ? (
               <div className="callout callout-success">
                 <CheckCircle2 aria-hidden="true" />

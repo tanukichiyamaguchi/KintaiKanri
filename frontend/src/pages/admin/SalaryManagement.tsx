@@ -1,9 +1,10 @@
 import { useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ChevronDown } from 'lucide-react';
-import { payrollApi } from '../../api';
+import { payrollApi, staffApi } from '../../api';
 import type { PayrollIssue, PayrollItem } from '../../types';
 import { useFetch } from '../../hooks/useFetch';
+import { useSave } from '../../hooks/useSave';
 import { FetchError, Field, Header, Loading, MonthStepper, Notice, Payslips } from '../../components/common';
 import { FinalizeModal, IncentiveModal, ReopenModal, TaxModal } from './PayrollModals';
 import { formatCurrency } from '../../utils/calculations';
@@ -35,27 +36,45 @@ export function SalaryManagement() {
     }, [ym])
   );
 
+  // 在籍状況（退職の人に明細を渡す方法を、確定の窓に出す）
+  const staffList = useFetch(staffApi.getList);
+
   const [openId, setOpenId] = useState('');
-  const [dialog, setDialog] = useState<Dialog | null>(null);
   const [done, setDone] = useState('');
+  // 開いている窓。月が変わったら閉じる（開いたときと別の月に保存しないように）
+  const [opened, setOpened] = useState<{ ym: string; dialog: Dialog } | null>(null);
+  const dialog = opened?.ym === ym ? opened.dialog : null;
+  const saving = useSave();
+  // 取り直している間と、保存している間は操作させない
+  const canOperate = isFresh && !saving.isSaving;
   // 支払日の変更は、その月を見ている間だけ
   const [payDateInput, setPayDateInput] = useState({ ym: '', value: '' });
   const payDate = payDateInput.ym === ym ? payDateInput.value : data?.payDate ?? '';
 
   const canFinalize = (item: PayrollItem) =>
-    isFresh && !!payDate && !hasError(data!.issues) && !item.finalized && !hasError(item.issues) && item.slip.netPay !== undefined;
+    canOperate && !!payDate && !hasError(data!.issues) && !item.finalized && !hasError(item.issues) && item.slip.netPay !== undefined;
   const ready = data ? data.items.filter(canFinalize) : [];
 
   const selectMonth = (next: string) => {
     setDone('');
     setOpenId('');
+    setOpened(null);
     setSearchParams({ ym: next }, { replace: true });
+  };
+  const openDialog = (next: Dialog) => {
+    saving.setError('');
+    setOpened({ ym, dialog: next });
   };
   const dialogProps = {
     yearMonth: ym,
-    onClose: () => setDialog(null),
+    saving,
+    onClose: () => {
+      setOpened(null);
+      // 保存できなかったとき（ほかの画面で変わっていたなど）は、今の内容で開き直せるように取り直す
+      if (saving.error) reload();
+    },
     onDone: (text: string) => {
-      setDialog(null);
+      setOpened(null);
       setDone(text);
       reload();
     },
@@ -70,7 +89,7 @@ export function SalaryManagement() {
 
       <main className="page-content">
         <section className="card" aria-label="月と支払日">
-          <MonthStepper value={ym} onChange={selectMonth} suffix="分" />
+          <MonthStepper value={ym} onChange={selectMonth} suffix="分" disabled={saving.isSaving} />
           {data && (
             <div className="mt-3">
               <Field label="支払日" hint="所得税は、支払日の年の税額表で決まります。">
@@ -133,9 +152,9 @@ export function SalaryManagement() {
                           item={item}
                           yearMonth={ym}
                           payDate={payDate}
-                          isFresh={isFresh}
+                          canOperate={canOperate}
                           canFinalize={canFinalize(item)}
-                          onOpen={setDialog}
+                          onOpen={openDialog}
                         />
                       )}
                     </div>
@@ -145,7 +164,7 @@ export function SalaryManagement() {
             </section>
 
             {ready.length > 1 && (
-              <button type="button" onClick={() => setDialog({ kind: 'finalize', items: ready })} className="btn btn-filled btn-lg btn-block mt-6">
+              <button type="button" onClick={() => openDialog({ kind: 'finalize', items: ready })} className="btn btn-filled btn-lg btn-block mt-6">
                 確定できる{ready.length}人をまとめて確定
               </button>
             )}
@@ -153,21 +172,20 @@ export function SalaryManagement() {
         )}
       </main>
 
-      {dialog?.kind === 'incentive' && <IncentiveModal item={dialog.item} {...dialogProps} />}
-      {dialog?.kind === 'tax' && <TaxModal item={dialog.item} payDate={payDate} {...dialogProps} />}
+      {dialog?.kind === 'incentive' && <IncentiveModal key={dialog.item.slip.staffId} item={dialog.item} {...dialogProps} />}
+      {dialog?.kind === 'tax' && <TaxModal key={dialog.item.slip.staffId} item={dialog.item} payDate={payDate} {...dialogProps} />}
       {dialog?.kind === 'reopen' && <ReopenModal item={dialog.item} {...dialogProps} />}
-      {dialog?.kind === 'finalize' && <FinalizeModal items={dialog.items} payDate={payDate} {...dialogProps} />}
+      {dialog?.kind === 'finalize' && <FinalizeModal items={dialog.items} payDate={payDate} staffList={staffList.data} {...dialogProps} />}
     </div>
   );
 }
 
 /** 1 人分の内訳と操作。 */
-function PayrollDetail({ item, yearMonth, payDate, isFresh, canFinalize, onOpen }: {
+function PayrollDetail({ item, yearMonth, payDate, canOperate, canFinalize, onOpen }: {
   item: PayrollItem;
   yearMonth: string;
   payDate: string;
-  /** 表示している計算結果が最新か（取り直している間は操作させない） */
-  isFresh: boolean;
+  canOperate: boolean;
   canFinalize: boolean;
   onOpen: (dialog: Dialog) => void;
 }) {
@@ -193,14 +211,14 @@ function PayrollDetail({ item, yearMonth, payDate, isFresh, canFinalize, onOpen 
             step="1. 歩合"
             value={inputs.incentives.length ? inputs.incentives.map(x => `${x.name} ${formatCurrency(x.amount)}`).join('・') : 'なし'}
             onClick={() => onOpen({ kind: 'incentive', item })}
-            disabled={!isFresh}
+            disabled={!canOperate}
           />
           <InputRow
             step="2. 所得税・住民税・年末調整"
             value={taxText}
             onClick={() => onOpen({ kind: 'tax', item })}
             // 税額は計算結果から調べるので、金額が出てから入力する
-            disabled={!isFresh || !payDate || slip.taxableAmount === undefined}
+            disabled={!canOperate || !payDate || slip.taxableAmount === undefined}
           />
         </div>
       )}
@@ -225,11 +243,11 @@ function PayrollDetail({ item, yearMonth, payDate, isFresh, canFinalize, onOpen 
         出勤簿を開く
       </Link>
       {finalized ? (
-        <button type="button" onClick={() => onOpen({ kind: 'reopen', item })} disabled={!isFresh} className="btn btn-danger-tinted btn-block">
+        <button type="button" onClick={() => onOpen({ kind: 'reopen', item })} disabled={!canOperate} className="btn btn-danger-tinted btn-block">
           確定を取り消す
         </button>
       ) : (
-        <button type="button" onClick={() => onOpen({ kind: 'finalize', items: [item] })} disabled={!canFinalize} className="btn btn-filled btn-block">
+        <button type="button" onClick={() => onOpen({ kind: 'finalize', items: [item] })} disabled={!canFinalize} className="btn btn-filled btn-block whitespace-normal [overflow-wrap:anywhere]">
           {slip.name}さんの給与を確定
         </button>
       )}

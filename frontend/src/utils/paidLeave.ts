@@ -24,7 +24,8 @@ export interface PaidLeaveMonthState {
 export function paidLeaveMonthState(balance: number, history: PaidLeaveRequest[], yearMonth: string): PaidLeaveMonthState {
   const prefix = `${yearMonth}-`;
   const inMonth = (r: PaidLeaveRequest) => String(r.leaveDate || '').startsWith(prefix);
-  const pending = history.filter(r => r.status === 'pending');
+  // 状態が空の行は、サーバーと同じく承認待ちとみなす（見落とすと、送信したときに取り下げになってしまう）
+  const pending = history.filter(r => (r.status || 'pending') === 'pending');
   const pendingDates = [...new Set(pending.filter(inMonth).map(r => r.leaveDate.slice(0, 10)))].sort();
   const approvedDates = [...new Set(history.filter(r => r.status === 'approved' && inMonth(r)).map(r => r.leaveDate.slice(0, 10)))].sort();
   const active = new Set([...pendingDates, ...approvedDates]);

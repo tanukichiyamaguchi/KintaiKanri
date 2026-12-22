@@ -51,7 +51,8 @@ export function detectShiftDiff(
         else if (late < 0) kinds.push('shift_change');
         if (longer > 0 && endLater > 0) {
           kinds.push('overtime');
-          details.overtimeMinutes = Math.min(longer, endLater);
+          // 給与と同じく実働の差で数えるため、予定より増えた休憩は引く
+          details.overtimeMinutes = Math.max(0, Math.min(longer, endLater) - (breakMinutes - details.plannedBreak!));
         } else if (endLater < -GRACE_MINUTES) {
           kinds.push('early_leave');
         }

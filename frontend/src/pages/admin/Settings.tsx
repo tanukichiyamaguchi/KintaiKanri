@@ -9,7 +9,7 @@ import { formatYearMonth } from '../../utils/yearMonth';
 
 /** 給与計算に使う決まりと保険料率。どちらも「何月分の給与から使うか」を付けて残す。 */
 export function SettingsPage() {
-  const { data, error, reload } = useFetch(payrollApi.settings);
+  const { data, error, isFresh, reload } = useFetch(payrollApi.settings);
   const [done, setDone] = useState('');
   const onSaved = (text: string) => {
     setDone(text);
@@ -34,8 +34,8 @@ export function SettingsPage() {
           )
         ) : (
           <>
-            <RulesForm saved={data.settings} onSaved={onSaved} />
-            <RatesForm saved={data.rates} onSaved={onSaved} />
+            <RulesForm saved={data.settings} isFresh={isFresh} onSaved={onSaved} />
+            <RatesForm saved={data.rates} isFresh={isFresh} onSaved={onSaved} />
           </>
         )}
       </main>
@@ -43,53 +43,108 @@ export function SettingsPage() {
   );
 }
 
+interface FormProps<T> {
+  /** 登録済みの内容（新しい順） */
+  saved: T[];
+  /** saved が最新か。取り直している間は入力させない（前の内容が欄に入らないように） */
+  isFresh: boolean;
+  onSaved: (text: string) => void;
+}
+
+/**
+ * 「何月分の給与から使うか」と、その下の入力欄。月を選ぶと、欄をその月に使っている登録の内容に入れ直す
+ * （ほかの月の内容のまま、気づかずに保存しないように）。
+ */
+function useMonthInput<T extends { effectiveMonth: string }, I>(saved: T[], toInput: (row?: T) => I) {
+  const [effectiveMonth, setEffectiveMonth] = useState('');
+  const [input, setInput] = useState(() => toInput(saved[0]));
+  const [isEdited, setIsEdited] = useState(false);
+  return {
+    effectiveMonth,
+    input,
+    update: (change: Partial<I>) => {
+      setInput(prev => ({ ...prev, ...change }));
+      setIsEdited(true);
+    },
+    selectMonth: (month: string) => {
+      if (month && saved.length > 0) {
+        const question = `下の欄を、${formatYearMonth(month)}分の給与に使っている内容に入れ直します。いま入力した内容は消えます。よろしいですか？`;
+        if (isEdited && !confirm(question)) return;
+        setInput(toInput(saved.find(row => row.effectiveMonth <= month)));
+        setIsEdited(false);
+      }
+      setEffectiveMonth(month);
+    },
+    /** 保存した後: 月を選んでいない状態に戻す */
+    reset: () => {
+      setEffectiveMonth('');
+      setIsEdited(false);
+    },
+  };
+}
+
 const PRORATION_LABEL = { calendar: '暦日数で割る', hours: '所定労働時間で割る', '': '決めていない' };
 
-function RulesForm({ saved, onSaved }: { saved: PayrollSettings[]; onSaved: (text: string) => void }) {
-  const latest = saved[0];
-  const [effectiveMonth, setEffectiveMonth] = useState('');
-  const [holidays, setHolidays] = useState(latest ? String(latest.annualHolidays) : '');
-  const [hours, setHours] = useState(latest ? String(Math.floor(latest.dailyMinutes / 60)) : '');
-  const [minutes, setMinutes] = useState(latest ? String(latest.dailyMinutes % 60) : '0');
-  const [variableHours, setVariableHours] = useState<boolean | null>(latest?.variableHours ?? null);
-  const [prorationMethod, setProrationMethod] = useState<PayrollSettings['prorationMethod']>(latest?.prorationMethod ?? '');
+const toRulesInput = (row?: PayrollSettings) => ({
+  holidays: row ? String(row.annualHolidays) : '',
+  hours: row ? String(Math.floor(row.dailyMinutes / 60)) : '',
+  minutes: row ? String(row.dailyMinutes % 60) : '0',
+  variableHours: row?.variableHours ?? null,
+  prorationMethod: row?.prorationMethod ?? '',
+});
+
+/** 「時間」と「分」の欄を分にする。整数でないとき、分が 60 以上のときは null（分は、空なら 0）。 */
+function parseHoursMinutes(hours: string, minutes: string): number | null {
+  const [h, m] = [hours, minutes].map(text => text.normalize('NFKC').trim());
+  if (!/^\d+$/.test(h) || !/^\d*$/.test(m) || Number(m) >= 60) return null;
+  return Number(h) * 60 + Number(m);
+}
+
+function RulesForm({ saved, isFresh, onSaved }: FormProps<PayrollSettings>) {
+  const { effectiveMonth, input, update, selectMonth, reset } = useMonthInput(saved, toRulesInput);
+  const { holidays, hours, minutes, variableHours, prorationMethod } = input;
   const { isSaving, error, setError, save } = useSave();
 
   const annualHolidays = parseYen(holidays);
-  const dailyMinutes = (parseYen(hours) ?? 0) * 60 + (parseYen(minutes) ?? 0);
+  const dailyMinutes = parseHoursMinutes(hours, minutes);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!effectiveMonth) return setError('何月分の給与から使うかを選んでください');
-    if (annualHolidays === null || !dailyMinutes) return setError('年間休日数と 1 日の所定労働時間を、数字で入力してください');
+    if (annualHolidays === null) return setError('年間休日数を、数字で入力してください');
+    if (!dailyMinutes) return setError('1 日の所定労働時間を、「時間」は整数、「分」は 0〜59 の整数で入力してください（例: 7 時間 30 分）');
     if (variableHours === null) return setError('変形労働時間制の「あり」「なし」を選んでください');
     const res = await save(() => payrollApi.saveSettings({ effectiveMonth, annualHolidays, dailyMinutes, variableHours, prorationMethod }));
     if (!res.success) return;
-    setEffectiveMonth('');
+    reset();
     onSaved(`${formatYearMonth(effectiveMonth)}分からの「給与計算の決まり」を保存しました`);
   };
 
   return (
-    <section className="section">
+    <fieldset disabled={isSaving || !isFresh} className="section min-w-0">
       <h2 className="section-header">給与計算の決まり</h2>
       <form onSubmit={handleSubmit} noValidate className="card space-y-4">
         <p className="t-footnote text-label-2">就業規則や雇用契約書のとおりに入力してください。残業代や控除の計算に使います。</p>
-        <Field label="何月分の給与から使うか" hint="初めて登録するときは、計算したい月のうち、いちばん古い月を選びます。">
-          <MonthSelect value={effectiveMonth} onChange={setEffectiveMonth} past={24} future={12} />
+        <Field
+          label="何月分の給与から使うか"
+          hint="初めて登録するときは、計算したい月のうち、いちばん古い月を選びます。登録があるときは、選んだ月に使っている内容が下の欄に入ります。"
+        >
+          <MonthSelect value={effectiveMonth} onChange={selectMonth} past={24} future={12} />
         </Field>
         <Field label="年間休日数（日）" hint="1 年間の、会社が決めた休みの日数。有給休暇は含みません。">
-          <input value={holidays} onChange={e => setHolidays(e.target.value)} inputMode="numeric" className="input tabular" />
+          <input value={holidays} onChange={e => update({ holidays: e.target.value })} inputMode="numeric" className="input tabular" />
         </Field>
         <div role="group" aria-label="1 日の所定労働時間">
           <p className="label">1 日の所定労働時間（休憩を除く）</p>
           <div className="flex items-center gap-2">
-            <input value={hours} onChange={e => setHours(e.target.value)} inputMode="numeric" aria-label="時間" className="input tabular" />
+            <input value={hours} onChange={e => update({ hours: e.target.value })} inputMode="numeric" aria-label="時間" className="input tabular" />
             <span className="t-body flex-shrink-0">時間</span>
-            <input value={minutes} onChange={e => setMinutes(e.target.value)} inputMode="numeric" aria-label="分" className="input tabular" />
+            <input value={minutes} onChange={e => update({ minutes: e.target.value })} inputMode="numeric" aria-label="分" className="input tabular" />
             <span className="t-body flex-shrink-0">分</span>
           </div>
+          <p className="mt-1.5 px-1 t-footnote text-label-2">1 日の契約時間が人によって違うお店には対応していません。</p>
         </div>
-        {annualHolidays !== null && annualHolidays < 365 && dailyMinutes > 0 && (
+        {annualHolidays !== null && annualHolidays < 365 && !!dailyMinutes && (
           <p className="tile t-footnote tabular">
             1 か月平均の所定労働時間: {((365 - annualHolidays) * dailyMinutes / 60 / 12).toFixed(2)} 時間
             <span className="block text-label-2">（365 − 休日数）× 1 日の時間 ÷ 12。月給をこの時間で割った額が、1 時間あたりの賃金です。</span>
@@ -100,7 +155,7 @@ function RulesForm({ saved, onSaved }: { saved: PayrollSettings[]; onSaved: (tex
             label="1 か月単位の変形労働時間制"
             options={[{ value: false, label: 'なし' }, { value: true, label: 'あり' }]}
             value={variableHours}
-            onChange={setVariableHours}
+            onChange={value => update({ variableHours: value })}
           />
           <p className="mt-1.5 px-1 t-footnote text-label-2">
             「あり」にできるのは、就業規則か労使協定で決めていて、月が始まる前にシフトの時間を決めているときだけです。
@@ -112,12 +167,18 @@ function RulesForm({ saved, onSaved }: { saved: PayrollSettings[]; onSaved: (tex
             </Notice>
           )}
         </div>
-        <Segmented
-          label="月の途中の入社・退職: 基本給の日割り"
-          options={(['calendar', 'hours', ''] as const).map(value => ({ value, label: PRORATION_LABEL[value] }))}
-          value={prorationMethod}
-          onChange={setProrationMethod}
-        />
+        <div>
+          <Segmented
+            label="月の途中の入社・退職: 基本給の日割り"
+            options={(['calendar', 'hours', ''] as const).map(value => ({ value, label: PRORATION_LABEL[value] }))}
+            value={prorationMethod}
+            onChange={value => update({ prorationMethod: value })}
+          />
+          <p className="mt-1.5 px-1 t-footnote text-label-2">
+            <span className="block">暦日数: 月給 × 在籍日数 ÷ その月の日数</span>
+            <span className="block">所定労働時間: 1 時間あたりの賃金 × 在籍した日のシフトの時間（月給が上限）</span>
+          </p>
+        </div>
         <SaveArea months={saved} effectiveMonth={effectiveMonth} error={error} isSaving={isSaving} />
       </form>
 
@@ -132,7 +193,7 @@ function RulesForm({ saved, onSaved }: { saved: PayrollSettings[]; onSaved: (tex
           ].join('・'),
         }))}
       />
-    </section>
+    </fieldset>
   );
 }
 
@@ -150,12 +211,16 @@ function bothSides(key: string, text: string): string {
   return key === 'employment' || !(rate > 0) ? '' : `。会社の分とあわせて ${Number((rate * 2).toFixed(3))}%`;
 }
 
-function RatesForm({ saved, onSaved }: { saved: PayrollRates[]; onSaved: (text: string) => void }) {
-  const [effectiveMonth, setEffectiveMonth] = useState('');
-  const [texts, setTexts] = useState<Record<string, string>>(() =>
-    Object.fromEntries(RATE_FIELDS.map(({ key }) => [key, saved[0] ? String(saved[0][key]) : '']))
-  );
+const toRatesInput = (row?: PayrollRates): Record<string, string> =>
+  Object.fromEntries(RATE_FIELDS.map(({ key }) => [key, row ? String(row[key]) : '']));
+
+function RatesForm({ saved, isFresh, onSaved }: FormProps<PayrollRates>) {
+  const { effectiveMonth, input: texts, update, selectMonth, reset } = useMonthInput(saved, toRatesInput);
   const { isSaving, error, setError, save } = useSave();
+  // 選んだ月の率がまだ登録されていないときに、欄に入れてある、それより前の月からの率
+  const older = effectiveMonth && !saved.some(row => row.effectiveMonth === effectiveMonth)
+    ? saved.find(row => row.effectiveMonth < effectiveMonth)
+    : undefined;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -166,29 +231,37 @@ function RatesForm({ saved, onSaved }: { saved: PayrollRates[]; onSaved: (text: 
       if (!/^\d+(\.\d+)?$/.test(text)) return setError(`${label}の率を、数字で入力してください`);
       rates[key] = Number(text);
     }
+    if (older && RATE_FIELDS.every(({ key }) => rates[key] === older[key])
+      && !confirm(`率が、${formatYearMonth(older.effectiveMonth)}分からの登録とすべて同じです。${formatYearMonth(effectiveMonth)}分の率を、表で確かめましたか？`)) return;
     const res = await save(() => payrollApi.saveRates(rates));
     if (!res.success) return;
-    setEffectiveMonth('');
+    reset();
     onSaved(`${formatYearMonth(effectiveMonth)}分からの保険料率を保存しました`);
   };
 
   return (
-    <section className="section">
+    <fieldset disabled={isSaving || !isFresh} className="section min-w-0">
       <h2 className="section-header">社会保険・雇用保険の料率（本人負担分）</h2>
       <form onSubmit={handleSubmit} noValidate className="card space-y-4">
         <p className="t-footnote text-label-2">
           はじめから入っている率は、協会けんぽ（東京）と一般の事業の雇用保険のものです。
           率は毎年 3 月分（健康保険・介護保険）と 4 月分（支援金・雇用保険）で変わるので、変わる月ごとに登録してください。新しい年度の率が未登録の間は、給与を確定できません。
         </p>
-        <Field label="何月分の給与から使うか">
-          <MonthSelect value={effectiveMonth} onChange={setEffectiveMonth} past={24} future={12} />
+        <Field label="何月分の給与から使うか" hint="下の欄には、その月までの登録のうち、いちばん新しい率が入ります。">
+          <MonthSelect value={effectiveMonth} onChange={selectMonth} past={24} future={12} />
         </Field>
+        {older && (
+          <Notice type="warning">
+            {formatYearMonth(effectiveMonth)}分からの率は、まだ登録がありません。下の欄は {formatYearMonth(older.effectiveMonth)}分からの率です。
+            協会けんぽなどの表を見て、変わったところを入れ直してください。
+          </Notice>
+        )}
         <div className="grid gap-4 sm:grid-cols-2">
           {RATE_FIELDS.map(({ key, label, hint }) => (
             <Field key={key} label={`${label}（%）`} hint={hint + bothSides(key, texts[key])}>
               <input
                 value={texts[key]}
-                onChange={e => setTexts(prev => ({ ...prev, [key]: e.target.value }))}
+                onChange={e => update({ [key]: e.target.value })}
                 inputMode="decimal"
                 className="input tabular"
               />
@@ -204,7 +277,7 @@ function RatesForm({ saved, onSaved }: { saved: PayrollRates[]; onSaved: (text: 
           text: RATE_FIELDS.map(({ key, label }) => `${label} ${r[key]}%`).join('・'),
         }))}
       />
-    </section>
+    </fieldset>
   );
 }
 
