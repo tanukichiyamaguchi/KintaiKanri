@@ -1,8 +1,18 @@
 // テスト用のお店。登場する人・金額はすべて架空のもの。
+import assert from 'node:assert/strict';
 import { createGas } from './harness.mjs';
 
 export const ICHIRO = 'S100001';
 export const HANAKO = 'S100002';
+
+/** shop.addRow に渡す、シートと見出し（11 月分） */
+export const TABLES = {
+  incentives: ['incentiveSheetName_(2026, 11)', 'INCENTIVE_HEADERS'],
+  taxes: ['taxSheetName_(2026, 11)', 'TAX_HEADERS'],
+  payHistory: ['SHEETS.PAY_HISTORY', 'PAY_HISTORY_HEADERS'],
+  settings: ['SHEETS.PAYROLL_SETTINGS', 'PAYROLL_SETTING_HEADERS'],
+  rates: ['SHEETS.INSURANCE_RATES', 'INSURANCE_RATE_HEADERS'],
+};
 
 const pad = n => String(n).padStart(2, '0');
 const daysIn = ym => new Date(Number(ym.slice(0, 4)), Number(ym.slice(5)), 0).getDate();
@@ -51,6 +61,20 @@ export function createShop({ now = '2026-12-10 12:00', settings = {} } = {}) {
         const t = openTable_(SHEETS.STAFF_MASTER, STAFF_MASTER_HEADERS);
         saveTableRow_(t, function (r) { return String(r.staff_id) === ${JSON.stringify(id)}; }, ${JSON.stringify(values)});
       })()`);
+    },
+    /** シートに 1 行、直接書く。table: Payroll.gs の openTable_ に渡す [シート名, 見出し] の式 */
+    addRow([sheetName, headers], values) {
+      gas.evaluate(`(function () {
+        const table = openTable_(${sheetName}, ${headers});
+        table.sheet.appendRow(toTableRow_(table, ${JSON.stringify(values)}));
+      })()`);
+    },
+    /** シートの 1 つのセルを、直接書き換える（row は見出しを 0 とする行の番号）。 */
+    setCell(name, row, column, value) {
+      const table = gas.values(name).map(r => [...r]);
+      assert.ok(table[row] && table[0].includes(column), `${name} に、${row} 行目か「${column}」の列がありません`);
+      table[row][table[0].indexOf(column)] = value;
+      gas.setSheet(name, table);
     },
     /** シフト表を作る。cells: { 氏名: { 日: '10:00-19:00' | '休' | '有給' } }。書いていない日は「休」。 */
     shift(ym, cells) {
@@ -143,3 +167,24 @@ export function normalNovember(shop) {
   shop.approveMonth(ICHIRO, '2026-11');
   shop.tax('2026-11', ICHIRO, 5000, 10000);
 }
+
+/**
+ * 平日 10:00〜19:00 の 11 月に、日ごとの違いだけを重ねた状態。
+ *   shift・work: { 日: 違い }（null は記録なし）  applications: [種別, 状態, 内容, 日（省けば 4 日）]  tax: [所得税, 住民税]（null は未入力）
+ */
+export function november({ shift = {}, work = {}, applications = [], tax = [5000, 10000], ...options } = {}) {
+  const shop = createShop(options);
+  shop.shift('2026-11', { '試験 一郎': { ...weekdays('2026-11', '10:00-19:00'), ...shift } });
+  const days = { ...weekdays('2026-11', ['10:00', '19:00']), ...work };
+  Object.keys(days).forEach(d => { if (!days[d]) delete days[d]; });
+  shop.work('2026-11', ICHIRO, days);
+  applications.forEach(([type, status, details, day = 4]) => shop.application(ICHIRO, `2026-11-${pad(day)}`, type, status, details));
+  shop.approveMonth(ICHIRO, '2026-11');
+  if (tax) shop.tax('2026-11', ICHIRO, ...tax);
+  return shop;
+}
+
+/** 確認事項の文。level で 'error'（確定できない）か 'warning'（注意）だけにする。 */
+export const messages = (result, level) => result.issues.filter(x => !level || x.level === level).map(x => x.message);
+export const hasMessage = (result, text, level) => assert.ok(messages(result, level).some(m => m.includes(text)),
+  `「${text}」がありません: ${result.issues.map(x => `[${x.level}] ${x.message}`).join(' / ')}`);

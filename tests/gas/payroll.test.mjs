@@ -1,22 +1,8 @@
 // 給与計算のテスト。期待値は手計算（1 時間あたりの賃金はちょうど 1,500 円 = 1 分 25 円）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createShop, normalNovember, weekdays, ICHIRO, HANAKO } from './shop.mjs';
+import { createShop, normalNovember, november, weekdays, messages, hasMessage, ICHIRO, HANAKO, TABLES } from './shop.mjs';
 
-/** 平日 10:00〜19:00 の 11 月に、日ごとの違いだけを重ねた状態。 */
-function november({ shift = {}, work = {}, applications = [], tax = [5000, 10000], ...options } = {}) {
-  const shop = createShop(options);
-  shop.shift('2026-11', { '試験 一郎': { ...weekdays('2026-11', '10:00-19:00'), ...shift } });
-  const days = { ...weekdays('2026-11', ['10:00', '19:00']), ...work };
-  Object.keys(days).forEach(d => { if (!days[d]) delete days[d]; });
-  shop.work('2026-11', ICHIRO, days);
-  applications.forEach(a => shop.application(ICHIRO, '2026-11-04', ...a));
-  shop.approveMonth(ICHIRO, '2026-11');
-  if (tax) shop.tax('2026-11', ICHIRO, ...tax);
-  return shop;
-}
-const messages = (result, level) => result.issues.filter(x => !level || x.level === level).map(x => x.message);
-const hasMessage = (result, text) => assert.ok(messages(result).some(m => m.includes(text)), `「${text}」がありません: ${messages(result).join(' / ')}`);
 
 test('残業も遅刻もない月: 支給・保険料・差引が 1 円まで合う', () => {
   const { slip, issues } = november().payroll('2026-11');
@@ -294,10 +280,6 @@ test('保険料率: 月ごとに変わり、登録した月の率を優先し、
 });
 
 test('シートに直接入力された誤りがあれば、0 円や古い率で計算しないで止める', () => {
-  const append = (shop, sheetName, headers, values) => shop.gas.evaluate(`(function () {
-    const table = openTable_(${sheetName}, ${headers});
-    table.sheet.appendRow(toTableRow_(table, ${JSON.stringify(values)}));
-  })()`);
   const problems = edit => {
     const shop = createShop();
     normalNovember(shop);
@@ -306,22 +288,22 @@ test('シートに直接入力された誤りがあれば、0 円や古い率で
     assert.equal(shop.finalize('2026-11', ICHIRO, slip.netPay ?? 0).success, false);
     return [...monthIssues, ...issues].filter(i => i.level === 'error').map(i => i.message).join();
   };
-  assert.match(problems(shop => append(shop, 'incentiveSheetName_(2026, 11)', 'INCENTIVE_HEADERS', {
+  assert.match(problems(shop => shop.addRow(TABLES.incentives, {
     staff_id: 's100001', name: '試験 一郎', item_name: '店販', amount: 30000,
   })), /歩合_202611 に、この月の給与計算の対象でない人の行があります.*: 試験 一郎/);
-  assert.match(problems(shop => append(shop, 'incentiveSheetName_(2026, 11)', 'INCENTIVE_HEADERS', {
+  assert.match(problems(shop => shop.addRow(TABLES.incentives, {
     staff_id: ICHIRO, item_name: '店販', amount: '30,000円',
   })), /歩合の金額が、円単位の数字ではありません/);
-  assert.match(problems(shop => append(shop, 'incentiveSheetName_(2026, 11)', 'INCENTIVE_HEADERS', {
+  assert.match(problems(shop => shop.addRow(TABLES.incentives, {
     staff_id: ICHIRO, item_name: '店販', amount: 1234.5,
   })), /歩合の金額が、円単位の数字ではありません/);
   // 税額のシートに同じ人の行が 2 つある・金額が文字
-  const tax = values => problems(shop => append(shop, 'taxSheetName_(2026, 11)', 'TAX_HEADERS', { staff_id: ICHIRO, ...values }));
+  const tax = values => problems(shop => shop.addRow(TABLES.taxes, { staff_id: ICHIRO, ...values }));
   assert.match(tax({ income_tax: 6000, resident_tax: 10000 }), /税額_202611 に、同じ人の行が 2 行以上あります/);
   // 画面で入力し直すと、1 行にまとまって計算できる
   const shop = createShop();
   normalNovember(shop);
-  append(shop, 'taxSheetName_(2026, 11)', 'TAX_HEADERS', { staff_id: ICHIRO, income_tax: 6000, resident_tax: 10000 });
+  shop.addRow(TABLES.taxes, { staff_id: ICHIRO, income_tax: 6000, resident_tax: 10000 });
   shop.tax('2026-11', ICHIRO, 5500, 10000);
   assert.deepEqual(shop.payroll('2026-11').issues.filter(i => i.level === 'error'), []);
   assert.equal(shop.payroll('2026-11').slip.incomeTax, 5500);
@@ -333,15 +315,15 @@ test('シートに直接入力された誤りがあれば、0 円や古い率で
   for (const column of ['所得税', '住民税', '年末調整']) assert.match(taxCell(column, '5,000円'), /所得税・住民税が入力されていません/);
   assert.match(taxCell('住民税', ''), /所得税・住民税が入力されていません/);
   // 「4.925%」と入れると、セルの値は 0.04925 になる
-  assert.match(problems(shop => append(shop, 'SHEETS.INSURANCE_RATES', 'INSURANCE_RATE_HEADERS', {
+  assert.match(problems(shop => shop.addRow(TABLES.rates, {
     effective_date: '2026-11', health_insurance_rate: 0.04925, child_support_rate: 0.115, nursing_insurance_rate: 0.81,
     pension_rate: 9.15, employment_insurance_rate: 0.5,
   })), /保険料率: 2026-11 分からの登録に誤りがあります。健康保険は、本人負担分の率を/);
-  assert.match(problems(shop => append(shop, 'SHEETS.INSURANCE_RATES', 'INSURANCE_RATE_HEADERS', {
+  assert.match(problems(shop => shop.addRow(TABLES.rates, {
     effective_date: '2026-11', health_insurance_rate: 4.925, child_support_rate: 0.115, nursing_insurance_rate: 0.81,
     pension_rate: '', employment_insurance_rate: 0.5,
   })), /保険料率: .*厚生年金は、本人負担分の率を/);
-  assert.match(problems(shop => append(shop, 'SHEETS.PAYROLL_SETTINGS', 'PAYROLL_SETTING_HEADERS', {
+  assert.match(problems(shop => shop.addRow(TABLES.settings, {
     effective_month: '2026-10', annual_holidays: '105日', daily_work_minutes: 480, variable_hours: 'なし',
   })), /年間休日数は/);
   assert.match(problems(shop => shop.setStaff(ICHIRO, { transportation: '15,000円' })), /交通費が、円単位の数字ではありません/);

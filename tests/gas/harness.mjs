@@ -66,7 +66,10 @@ export function createGas(options = {}) {
       const event = { parameter: { action, ...params } };
       if (body) event.postData = { contents: JSON.stringify(body) };
       const text = evaluate(`${body ? 'doPost' : 'doGet'}(${JSON.stringify(event)}).getContent()`);
-      return JSON.parse(text);
+      const result = JSON.parse(text);
+      // 断るときは success: false と理由。うまくいったときは error がない
+      if ((result.success === false) !== !!result.error) throw new Error(action + ' の返事がおかしい: ' + text);
+      return result;
     },
     hasSheet: name => evaluate(`!!__book.getSheetByName(${JSON.stringify(name)})`),
     /** シートの中身を、日付は 'YYYY-MM-DD HH:mm' の文字列にして返す。 */
