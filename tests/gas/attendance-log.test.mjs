@@ -42,6 +42,21 @@ test('出勤簿: 法定休日・深夜・所定外・翌日の退勤・時刻の
   assert.deepEqual([slip.workMinutes, slip.overtimeMinutes, slip.nightMinutes, slip.legalHolidayMinutes].map(m => m / 60), [65.25, 4, 4, 5.5]);
 });
 
+test('出勤簿: 短い日に長い休憩を入れても、午前と午後の合計は総労働時間と同じ', () => {
+  const shop = createShop();
+  const manual = (start, end, minutes) => [start, end, minutes, '', true];
+  shop.work('2026-11', ICHIRO, { 4: manual('10:00', '15:00', 60), 5: manual('10:00', '14:00', 30), 6: manual('10:00', '15:00', 30) });
+  rebuild(shop);
+  const v = shop.gas.values(LOG);
+  const line = row => row.slice(2, 9).map(x => (typeof x === 'number' ? hours(x) : x));
+  assert.deepEqual([4, 5, 6].map(d => line(v[2 + d])), [
+    ['10:00', '15:00', 4, '', '', 0, 4],
+    ['10:00', '14:00', 3.5, '', '', 0, 3.5],
+    ['10:00', '14:00', 4, '14:30', '15:00', 0.5, 4.5],
+  ]);
+  assert.deepEqual(line(v[33]), ['', '', 11.5, '', '', 0.5, 12]);
+});
+
 test('出勤簿: 残業と所定は「給与設定」の決まりで決める（1 日の所定・変形労働時間制）', () => {
   const log = settings => {
     const shop = createShop({ settings });

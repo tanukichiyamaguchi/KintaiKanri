@@ -200,6 +200,114 @@ test('時効をまたいで登録と取り消しをくり返しても、残日�
   assert.ok(shop.gas.rows('有給付与履歴').some(r => r['備考'].includes('取り消した')));
 });
 
+// ---- 手で足した日数・前に勤めていたときの有給 ----
+
+const ledgerRows = (shop, kind) => shop.gas.rows('有給付与履歴').filter(r => r['区分'] === kind)
+  .map(r => [r['対象日'].slice(0, 10), r['日数']]);
+
+/** 確認の文が出る保存を、確認まで済ませる。 */
+function confirmLeave(shop, fields, paidLeaveBalance) {
+  const asked = shop.admin('staff/update', { staffId: ICHIRO, ...fields });
+  const saved = shop.admin('staff/update', {
+    staffId: ICHIRO, ...fields, paidLeaveBalance, paidLeaveBalanceBefore: cell(shop), leaveCheckedFor: asked.leaveCheck.hireDate,
+  });
+  assert.equal(saved.success, true, saved.error);
+  return asked;
+}
+
+test('手で足した有給は、入社日を直しても・在籍に戻しても、付与分と一緒に時効で消えない', () => {
+  /** 2026-01-10 入社。7/10 の 10 日に、手で 3 日足して、5 日使った人（残 8 日）が、2028-07-12 に何日になるか */
+  const later = change => {
+    const shop = createShop({ now: '2026-07-20 12:00' });
+    shop.setStaff(ICHIRO, { hire_date: '2026-01-10', paid_leave_balance: 0 });
+    assert.equal(overview(shop).balance, 10);
+    assert.equal(saveBalance(shop, 13).success, true);
+    AUGUST.forEach(date => assert.equal(register(shop, date).success, true));
+    shop.now('2026-09-01 12:00');
+    change(shop);
+    assert.equal(cell(shop), 8);
+    shop.now('2027-07-12 12:00');
+    overview(shop);
+    shop.now('2028-07-12 12:00');
+    return [overview(shop).balance, ...ledgerRows(shop, '失効').map(r => r[1])];
+  };
+  const expected = [26, -5]; // 3 + 11 + 12。消えるのは、1 回目の付与分の残り 5 日だけ
+  assert.deepEqual(later(() => {}), expected);
+  assert.deepEqual(later(shop => {
+    confirmLeave(shop, { hireDate: '2026-01-11' }, 8);
+    assert.deepEqual(ledgerRows(shop, '調整'), [['2026-09-01', 3]]);
+    assert.match(shop.gas.rows('有給付与履歴').find(r => r['区分'] === '調整')['備考'], /残日数 5 日より多く入れた分/);
+  }), expected);
+  assert.deepEqual(later(shop => {
+    assert.equal(shop.admin('staff/update', { staffId: ICHIRO, status: 'inactive', retireDate: '2026-08-31' }).success, true);
+    confirmLeave(shop, { status: 'active', retireDate: '' }, 8);
+  }), expected);
+});
+
+test('スタッフの追加: 計算した残日数より多く入れた分は、手で足した日数として記録する（入社日が未登録の人は記録しない）', () => {
+  const shop = createShop({ now: '2026-09-01 12:00' });
+  const add = (name, more) => shop.admin('staff', { name, email: `${more.hireDate || 'none'}@example.com`, password: 'password', ...more });
+  assert.equal(add('新人 三郎', { hireDate: '2026-01-10', paidLeaveBalance: 13, leaveCheckedFor: '2026-01-10' }).success, true);
+  assert.deepEqual(ledgerRows(shop, '調整'), [['2026-09-01', 3]]);
+  assert.equal(add('新人 四郎', { paidLeaveBalance: 13 }).success, true);
+  assert.equal(add('新人 五郎', { hireDate: '2026-01-11', paidLeaveBalance: 9, leaveCheckedFor: '2026-01-11' }).success, true);
+  assert.deepEqual(ledgerRows(shop, '調整'), [['2026-09-01', 3]]);
+});
+
+test('付与日に手で足した有給も、付与分と一緒に時効で消えない', () => {
+  const shop = createShop({ now: '2026-07-10 12:00' });
+  shop.setStaff(ICHIRO, { hire_date: '2026-01-10', paid_leave_balance: 0 });
+  assert.equal(overview(shop).balance, 10);
+  assert.equal(saveBalance(shop, 15).success, true);
+  assert.equal(register(shop, '2026-08-03').success, true);
+  shop.now('2028-07-10 12:00');
+  assert.equal(overview(shop).balance, 28); // 5 + 11 + 12
+  assert.deepEqual(ledgerRows(shop, '失効'), [['2028-07-10', -9]]);
+});
+
+test('有給残日数を打ち間違えて、同じ日に直しても、時効で消える日数は変わらない', () => {
+  for (const mistake of [100, 1]) {
+    const shop = tenDaysShop();
+    assert.equal(saveBalance(shop, mistake).success, true);
+    assert.equal(saveBalance(shop, 10).success, true);
+    shop.now('2028-07-14 12:00');
+    assert.equal(overview(shop).balance, 23); // 11 + 12
+    assert.deepEqual(ledgerRows(shop, '失効'), [['2028-07-14', -10]]);
+  }
+});
+
+test('入り直した人の、前に勤めていたときの有給を取り消しても、残日数は変わらない', () => {
+  const leave = (shop, retireDate) =>
+    assert.equal(shop.admin('staff/update', { staffId: ICHIRO, status: 'inactive', retireDate }).success, true);
+  const shop = tenDaysShop();
+  ['2026-12-16', '2026-12-17'].forEach(date => assert.equal(register(shop, date).success, true));
+  leave(shop, '2026-12-31');
+  shop.now('2027-02-01 12:00');
+  confirmLeave(shop, { status: 'active', retireDate: '', hireDate: '2027-02-01' }, 0);
+  shop.now('2027-08-02 12:00');
+  assert.equal(overview(shop).balance, 10);
+  assert.deepEqual(update(shop, '2026-12-16', 'rejected'), { success: true, data: { balance: 10 } });
+  assert.equal(cell(shop), 10);
+  // 入り直した後の有給は、これまでどおり、取り消すと戻る
+  assert.equal(register(shop, '2027-08-09').data.balance, 9);
+  assert.equal(update(shop, '2027-08-09', 'rejected').data.balance, 10);
+  // 時効の後に取り消しても、消えた日数は変わらない
+  shop.now('2029-08-02 12:00');
+  assert.equal(overview(shop).balance, 23);
+  assert.equal(update(shop, '2026-12-17', 'rejected').data.balance, 23);
+  assert.deepEqual(ledgerRows(shop, '失効'), [['2029-08-01', -10]]);
+
+  // 前の勤めに付与がなく、手で足した日を使っていた人も同じ
+  const short = createShop({ now: '2026-09-01 12:00' });
+  short.setStaff(ICHIRO, { hire_date: '2026-08-01', paid_leave_balance: 0 });
+  assert.equal(saveBalance(short, 1).success, true);
+  assert.equal(register(short, '2026-09-10').data.balance, 0);
+  leave(short, '2026-10-31');
+  short.now('2026-12-01 12:00');
+  assert.equal(short.admin('staff/update', { staffId: ICHIRO, status: 'active', retireDate: '', hireDate: '2026-12-01' }).success, true);
+  assert.equal(update(short, '2026-09-10', 'rejected').data.balance, 0);
+});
+
 // ---- 給与を確定した月・画面を開いた後に変わった申請 ----
 
 test('給与を確定した月の有給: 承認待ちは却下だけできる。承認・取り消し・スタッフの申請は断る', () => {

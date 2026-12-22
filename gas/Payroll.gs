@@ -1431,10 +1431,12 @@ function planOldPayTerms_(current, values, payFromMonth, updatedBy) {
     return { index: i, values: values, month: formatYearMonthValue_(values.until_month) };
   }).filter(function (h) { return h.index > 0 && String(h.values.staff_id) === String(current.staff_id); });
 
+  const usedIn = function (month) { return payTermsFor_(history.map(function (h) { return h.values; }), old, month); };
+
   return {
     write: function (undo) {
       if (!history.some(function (h) { return h.month === until; })) {
-        const before = payTermsFor_(history.map(function (h) { return h.values; }), old, until);
+        const before = usedIn(until);
         const row = { staff_id: current.staff_id, name: textCell_(current.name), until_month: until, updated_at: new Date().toISOString(), updated_by: textCell_(updatedBy) };
         PAY_TERM_COLUMNS.forEach(function (x) { row[x[0]] = before[x[1]]; });
         undo(function () {
@@ -1442,12 +1444,19 @@ function planOldPayTerms_(current, values, payFromMonth, updatedBy) {
         });
         table.sheet.appendRow(toTableRow_(table, row));
       }
-      // もっと後の月からの変更が先に登録してあれば、今回変えた項目だけを、そこまでの分にも反映する
+      // もっと後の月からの変更が先に登録してあれば、今回変えた項目だけを、そこまでの分にも反映する。
+      // 履歴に残したときに未登録だった項目は、後で登録した額で計算しているので、変える前に、その額を書いておく
       const newValues = {};
       changed.forEach(function (x) { newValues[x[0]] = next[x[1]]; });
-      history.filter(function (h) { return h.month > until; }).forEach(function (h) {
-        undo(function () { restoreCells_(table, h.index + 1, rows[h.index], Object.keys(newValues)); });
-        setRowValuesByColumnNames_(table.sheet, h.index + 1, table.headers, rows[h.index], newValues);
+      history.filter(function (h) { return h.month >= until; }).forEach(function (h) {
+        const used = usedIn(h.month);
+        const cells = {};
+        PAY_TERM_COLUMNS.forEach(function (x) {
+          if (x[1] === 'standardMonthly' ? !h.values.standard_monthly : !h.values.monthly_salary) cells[x[0]] = used[x[1]];
+        });
+        if (h.month > until) Object.assign(cells, newValues);
+        undo(function () { restoreCells_(table, h.index + 1, rows[h.index], Object.keys(cells)); });
+        setRowValuesByColumnNames_(table.sheet, h.index + 1, table.headers, rows[h.index], cells);
       });
     },
   };

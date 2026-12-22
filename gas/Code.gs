@@ -1927,12 +1927,15 @@ function updateStaffCore_(body, session) {
   const recounts = !!hireDate && (values.hire_date !== undefined || (current.status === 'inactive' && values.status === 'active'));
   const ledger = readPaidLeaveGrantRows_();
   const mine = ledger.rows.filter(function (r) { return r.staffId === String(current.staff_id); });
-  const recount = recounts && recountPaidLeave_(hireDate, readPaidLeaveRows_().rows.filter(function (r) {
+  const leaveDates = recounts ? readPaidLeaveRows_().rows.filter(function (r) {
     return r.staffId === String(current.staff_id) && r.status === 'approved';
-  }).map(function (r) { return r.date; }), today);
+  }).map(function (r) { return r.date; }) : [];
+  const recount = recounts && recountPaidLeave_(hireDate, leaveDates, today);
   const check = recounts ? paidLeaveCheck_(body, hireDate, recount, mine, current.paid_leave_balance, Object.assign({}, current, values)) : null;
   if (check) return check;
   if (recounts && nextBalance === null) return { success: false, error: '有給残日数が数字になっていません。残日数を入力してから、もう一度保存してください' };
+  // 入社日より前の有給（前に勤めていたときの分）がある人は、残日数が同じでも記録を始め直す（数えていないことが分かるように）
+  const restarts = recounts && (body.leaveCheckedFor === hireDate || leaveDates.some(function (d) { return d < hireDate; }));
   if (nextBalance !== balance) values.paid_leave_balance = leaveBalanceInput_(nextBalance, recount && recount.balance);
 
   const oldTerms = planOldPayTerms_(current, values, body.payFromMonth, session.name);
@@ -1943,7 +1946,7 @@ function updateStaffCore_(body, session) {
     if (oldTerms.write) oldTerms.write(undo);
     undo(function () { restoreCells_(table, index + 2, rows[index + 1], Object.keys(values)); });
     setRowValuesByColumnNames_(table.sheet, index + 2, table.headers, rows[index + 1], accountCells_(values));
-    if (recounts && body.leaveCheckedFor === hireDate) {
+    if (restarts) {
       startPaidLeave_(ledger, Object.assign({}, current, values), hireDate, recount, nextBalance, today, undo);
     } else if (nextBalance !== balance) {
       appendPaidLeaveGrantEntries_(ledger, [{
@@ -2472,7 +2475,7 @@ function payrollLockError_(staffId, yearMonth, byStaff) {
 //     管理者に見せ、残日数を確かめてもらってから、記録を作り直す（recountPaidLeave_ / startPaidLeave_）。
 //   - スプレッドシートで入社日を直接書き換えると、記録と付与日が合わなくなる。その間は自動の付与と時効を止め、
 //     有給休暇の画面で知らせる（paidLeaveRecordMatches_）。残日数のセルが数字ではないとき（空欄や「15日」）も同じ。
-//   - 管理者がスタッフ管理で残日数を変えた場合は「調整」として記録する。
+//   - 管理者がスタッフ管理で残日数を変えた場合は「調整」として記録する。手で足した日数は、時効では消えない。
 // ============================================================
 
 const STATUTORY_PAID_LEAVE_DAYS = [10, 11, 12, 14, 16, 18, 20];
@@ -2715,7 +2718,7 @@ function paidLeaveCheck_(body, hireYmd, recount, ledger, balance, staff) {
 
 /**
  * 有給の記録を、今日の残日数（balance）から始め直す。前の記録は「取消」にして残し、「開始」と、
- * まだ有効な付与（残日数に含まれている分。時効と年 5 日の計算に使う）を書く。時効になった付与分も「付与」と「失効」を書く
+ * まだ有効な付与（残日数に含まれている分。時効と年 5 日の計算に使う）と、手で足した日数（「調整」）を書く。時効になった付与分も「付与」と「失効」を書く
  * （後からその期間の有給が変わったときに、残日数ではなく「失効」を直すため）。
  *  recount: recountPaidLeave_ の結果
  *  undo: ほかの書き込みとまとめて writePaidLeave_ の中で呼ぶときに渡す
@@ -2751,6 +2754,14 @@ function startPaidLeave_(ctx, staff, hireYmd, recount, balance, todayYmd, undo) 
     }));
   });
   recount.grants.forEach(function (g) { entries.push(grantEntry(g, '「開始」の残日数に含まれている')); });
+  // 数え直した日数より多く入れた分は、手で足した日数。記録しないと、付与の残りとみなされて、時効で一緒に消えてしまう
+  //（入社日が未登録の人は、付与分がいくつ入っているか分からないので、入社日を登録したときの数え直しに任せる）
+  if (hireYmd && balance > recount.balance) {
+    entries.push(entry({
+      kind: 'adjust', target_date: todayYmd, days: balance - recount.balance, balance_after: balance,
+      remarks: '入社日から数えた残日数 ' + recount.balance + ' 日より多く入れた分（手で足した日数。時効では消えない）',
+    }));
+  }
   entries.push(entry({
     kind: 'start', target_date: todayYmd, days: 0, balance_after: balance,
     remarks: '今日の残日数 ' + balance + ' 日（今日までの付与分を含む）。明日からの付与は、入社日をもとに自動で足す',
@@ -2868,11 +2879,18 @@ function paidLeaveLapseRemark_(grantYmd, days) {
  *  grants: 残日数に入っている付与
  */
 function paidLeaveLeftAtLapse_(grant, lapseYmd, balance, grants, ledger, leaveDates) {
+  // 管理者が手で直した日数。同じ日の分は差し引きする（打ち間違えて、すぐ直した分は、なかったことにする）
+  const adjusted = {};
+  ledger.forEach(function (r) { if (r.kind === 'adjust') adjusted[r.date] = (adjusted[r.date] || 0) + r.days; });
+  const adjustedDays = function (isTarget) {
+    return Object.keys(adjusted).reduce(function (sum, date) { return isTarget(date, adjusted[date]) ? sum + adjusted[date] : sum; }, 0);
+  };
+  // 付与日に足した分は、付与の後（自動の付与は、その日の最初の読み込みで済んでいる）
   const newer = grants.reduce(function (sum, g) { return g.grantNo > grant.grantNo ? sum + g.days : sum; }, 0)
-    + ledger.reduce(function (sum, r) { return r.kind === 'adjust' && r.days > 0 && r.date > grant.date ? sum + r.days : sum; }, 0);
+    + adjustedDays(function (date, days) { return days > 0 && date >= grant.date; });
   // 時効の日から後の有給と、管理者が減らした分は、新しい付与分から使う（残日数からはすでに引いてあるので足し戻して数える）
   const later = leaveDates.filter(function (d) { return d >= lapseYmd; }).length
-    - ledger.reduce(function (sum, r) { return r.kind === 'adjust' && r.days < 0 && r.date >= lapseYmd ? sum + r.days : sum; }, 0);
+    - adjustedDays(function (date, days) { return days < 0 && date >= lapseYmd; });
   return balance + later - newer;
 }
 
@@ -2907,16 +2925,24 @@ function paidLeaveLapseToCorrect_(ledger, leaveDates, balance, ymd, change) {
  * 有給 1 日分の変更（change: 承認・登録は −1、承認済みの取り消しは +1）が、何を変えるかを決める（まだ書かない）。
  *  ctx: readPaidLeaveRows_ の結果（変更する前）。付与の記録は、最初の 1 回だけ読んで ctx.ledger に持つ
  *  staff: スタッフマスターの行（残日数が数として読めること）
- * 戻り値: { date, change, before: 今の残日数, balance: 変更後の残日数, ledger, lapse: 直す「失効」（なければ null で、残日数を変える） }
+ * 戻り値: { date, change: 変わる日数, before: 今の残日数, balance: 変更後の残日数, ledger, lapse: 直す「失効」（なければ null で、残日数を変える） }
  */
 function planPaidLeaveDay_(ctx, staff, ymd, change) {
   const sid = String(staff.staff_id);
   const before = paidLeaveBalanceFromCell_(staff.paid_leave_balance);
   ctx.ledger = ctx.ledger || readPaidLeaveGrantRows_();
-  const lapse = paidLeaveLapseToCorrect_(
-    ctx.ledger.rows.filter(function (r) { return r.staffId === sid; }),
-    ctx.rows.filter(function (r) { return r.staffId === sid && r.status === 'approved'; }).map(function (r) { return r.date; }),
-    before, ymd, change);
+  const ledger = ctx.ledger.rows.filter(function (r) { return r.staffId === sid; });
+  const leaves = ctx.rows.filter(function (r) { return r.staffId === sid && r.status === 'approved'; });
+
+  // 入社日より前の有給（前に勤めていたときの分）は、数え直した残日数に入っていないので、取り消しても日数は変わらない
+  //（数え直しの後に登録した分は、残日数から引いてあるので、取り消したら戻す）
+  const recountedOn = paidLeaveRecord_(ledger).startDate;
+  const isNotCounted = change > 0 && ymd < toYmdString_(staff.hire_date) && leaves.some(function (r) {
+    return r.date === ymd && r.approvedDate && r.approvedDate <= recountedOn;
+  });
+  if (isNotCounted) return { date: ymd, change: 0, before: before, balance: before, ledger: ctx.ledger, lapse: null };
+
+  const lapse = paidLeaveLapseToCorrect_(ledger, leaves.map(function (r) { return r.date; }), before, ymd, change);
   return { date: ymd, change: change, before: before, balance: lapse ? before : before + change, ledger: ctx.ledger, lapse: lapse };
 }
 
@@ -5587,7 +5613,8 @@ function buildAttendanceLog_(src, staff) {
   const rows = allDays.filter(function (d) { return d.inMonth; }).map(function (d) {
     const j = judgeWorkDay_(d);
     const spans = d.clockIn && d.clockOut && !d.timeError ? workSpans_(d.clockIn, d.clockOut, d.breakMinutes) : [];
-    const am = spans[0] ? spans[0][1] - spans[0][0] : 0;
+    // 午前・午後に分けられない日（休憩が出勤の 4 時間後からに収まらない日も）は、休憩を引いた時間をそのまま書く
+    const am = spans.length === 1 ? d.workMinutes : (spans[0] ? spans[0][1] - spans[0][0] : 0);
     const pm = spans[1] ? spans[1][1] - spans[1][0] : 0;
     const legalHoliday = d.legalHoliday ? d.workMinutes : 0;
     const notes = j.notes.slice();

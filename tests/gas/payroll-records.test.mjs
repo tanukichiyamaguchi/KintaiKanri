@@ -316,6 +316,28 @@ test('月給か標準報酬月額が未登録のうちに、もう一方を変�
   assert.deepEqual(novemberOf({ standard_monthly: '' }, { monthlySalary: 280000, payFromMonth: '2026-12' }, { standardMonthly: 260000 }), [260000, 23790, 206806, []]);
 });
 
+test('未登録だった月給や標準報酬月額を、登録した後に同じ月から変えても、前の月は変える前の額で計算する', () => {
+  const novemberOf = (registered, ...updates) => {
+    const shop = november();
+    shop.setStaff(ICHIRO, registered);
+    updates.forEach(body => assert.equal(shop.admin('staff/update', { staffId: ICHIRO, ...body }).success, true));
+    const { slip, issues } = shop.payroll('2026-11');
+    assert.deepEqual(issues, []);
+    return [slip.baseSalary, slip.standardMonthly, slip.netPay];
+  };
+  const from = payFromMonth => values => ({ ...values, payFromMonth });
+  const [december, january] = [from('2026-12'), from('2027-01')];
+  // 11 月分はどれも 月給 260,000 円・標準報酬月額 260,000 円のまま
+  for (const [registered, ...updates] of [
+    [{ standard_monthly: '' }, december({ monthlySalary: 280000, standardMonthly: 260000 }), december({ standardMonthly: 280000 })],
+    [{ standard_monthly: '' }, december({ monthlySalary: 280000 }), { standardMonthly: 260000 }, december({ standardMonthly: 280000 })],
+    [{ monthly_salary: 0 }, december({ standardMonthly: 280000 }), { monthlySalary: 260000 }, december({ monthlySalary: 280000 })],
+    // 先に登録した月より前の月から、別の項目を変えたとき・さらに後の月から変えたとき
+    [{ standard_monthly: '' }, january({ monthlySalary: 280000 }), { standardMonthly: 260000 }, december({ standardMonthly: 280000 })],
+    [{ standard_monthly: '' }, december({ monthlySalary: 280000 }), { standardMonthly: 260000 }, january({ standardMonthly: 280000 })],
+  ]) assert.deepEqual(novemberOf(registered, ...updates), [260000, 260000, 206806], JSON.stringify(updates));
+});
+
 test('給与設定: 適用開始月ごとに別の行で残り、前の月は前の決まりで計算する', () => {
   const shop = november(); // 2026 年 4 月から、年間休日 105 日
   assert.equal(shop.settings({ effectiveMonth: '2026-12', annualHolidays: 110 }).success, true);
