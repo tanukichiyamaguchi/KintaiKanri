@@ -200,6 +200,35 @@ test('変形労働時間制: 月の総枠・週の枠を超えた分も残業。
   assert.equal(shop.payroll('2026-12').slip.overtimeMinutes, 0); // 12/1〜5 は 4 日 × 8 時間のシフトどおり
 });
 
+test('変形労働時間制: 週 44 時間より長く決めた週は、決めた時間を超えた分だけが残業。端数の週の枠は 1 分未満を切り捨てる', () => {
+  // 11/9〜13 は 1 日 10 時間・週 50 時間のシフト。休みの 14 日（土）に 2 時間出ると、週 52 時間
+  const long = Object.fromEntries([9, 10, 11, 12, 13].map(d => [d, '10:00-21:00']));
+  const slipOf = work => november({
+    settings: { variableHours: true }, shift: long, work: { ...Object.fromEntries(Object.keys(long).map(d => [d, ['10:00', '21:00']])), ...work },
+  }).payroll('2026-11').slip;
+  assert.deepEqual([slipOf({}).overtimeMinutes, slipOf({}).grossPay], [0, 260000]);
+  const extra = slipOf({ 14: ['10:00', '12:00'] });
+  assert.deepEqual([extra.overtimeMinutes, extra.overtimeInPlanMinutes, extra.extraMinutes, extra.overtimePay], [120, 0, 0, 3750]);
+
+  // 2026-12 の最初の週は、1 日（火）〜5 日（土）の 5 日: 枠は 44 時間 × 5 ÷ 7 = 1,885.7 分。1〜3 日の 1,440 分と 4 日の 451 分で 1,891 分
+  const shop = createShop({ now: '2027-01-10 12:00', settings: { variableHours: true } });
+  shop.shift('2026-12', { '試験 一郎': { 1: '10:00-19:00', 2: '10:00-19:00', 3: '10:00-19:00' } });
+  shop.work('2026-12', ICHIRO, { 1: ['10:00', '19:00'], 2: ['10:00', '19:00'], 3: ['10:00', '19:00'], 4: ['10:00', '17:31', 0, '', true] });
+  const { overtimeMinutes, extraMinutes } = shop.payroll('2026-12').slip;
+  assert.deepEqual([overtimeMinutes, extraMinutes], [6, 445]);
+});
+
+test('法定休日労働の日の早退は、基本給から引かない（働いた分だけを 135% で払う）', () => {
+  const week = Object.fromEntries([8, 9, 10, 11, 12, 13, 14].map(d => [d, d])); // 日曜〜土曜。1 日 5 時間のシフト
+  const { slip } = november({
+    shift: Object.fromEntries(Object.keys(week).map(d => [d, '10:00-15:00'])),
+    work: { ...Object.fromEntries(Object.keys(week).map(d => [d, ['10:00', '15:00']])), 14: ['10:00', '14:00'] },
+    applications: [['early_leave', 'approved', { reasonType: 'personal', actualStart: '10:00', actualEnd: '14:00' }, 14]],
+  }).payroll('2026-11');
+  assert.deepEqual([slip.legalHolidayMinutes, slip.holidayPay], [240, 8100]); // 4 時間 × 1,500 × 1.35
+  assert.deepEqual([slip.lateEarlyMinutes, slip.lateEarlyDeduction, slip.grossPay], [0, 0, 268100]);
+});
+
 test('月の合計で残業を判定するのは、変形労働時間制のときだけ', () => {
   // 週 44 時間ちょうど（日〜木 8 時間・金 4 時間）× 4 週 ＋ 29・30 日 = 192 時間。30 日の月の総枠は 188.6 時間
   const shift = {};
@@ -227,6 +256,7 @@ test('深夜は、早朝（5 時まで）の出勤にも付ける。翌 5 時の
   const early = slipOf('04:00-13:00', ['04:00', '13:00']);
   assert.equal(early.nightMinutes, 60);
   assert.equal(early.nightPay, 375); // 1 時間 × 1,500 × 0.25
+  assert.equal(slipOf('00:00-09:00', ['00:00', '09:00']).nightMinutes, 300); // 0 時〜5 時
   const late = slipOf('20:00-05:00', ['20:00', '05:00']);
   assert.equal(late.nightMinutes, 420); // 22 時〜翌 5 時
   assert.equal(late.nightPay, 2625);

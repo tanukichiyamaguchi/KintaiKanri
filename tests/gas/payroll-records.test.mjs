@@ -16,7 +16,14 @@ test('勤怠や登録に誤りがある月は、理由を出して確定でき�
   refused('同じ日の勤怠が 2 行以上あります: 11/4', {}, shop => shop.work('2026-11', ICHIRO, { 4: ['10:00', '19:00'] }));
   refused('退勤が出勤より前の時刻です: 11/4', { work: { 4: ['10:00', '05:01'] } });
   refused('勤務時間を計算できません: 11/4', { work: { 4: ['10:00', '11:00', 60, '', true] } });
+  refused('勤務時間を計算できません: 11/4', { work: { 4: ['10:00', '10:00'] } });
   refused('時刻を読み取れません: 11/2', {}, shop => shop.setCell('勤怠_202611', 1, '出勤', '10時'));
+  refused('時刻を読み取れません: 11/2', {}, shop => shop.setCell('勤怠_202611', 1, '退勤', '19時'));
+  // 手動の休憩のセルに「1:00」と書くと、スプレッドシートは分数ではなく時刻とみなす
+  refused('休憩の分数を読み取れません: 11/2', { work: { 2: ['10:00', '19:00', 60, '', true] } }, shop => shop.gas.evaluate(`(function () {
+    const sheet = getAttendanceSheet(2026, 11);
+    sheet.getRange(2, findHeaderIndex_(getHeaderRow_(sheet), 'break_minutes') + 1).setValue(new Date(1899, 11, 30, 1, 0));
+  })()`));
   refused('出勤か退勤の時刻が入っていません: 11/2', {}, shop => shop.setCell('勤怠_202611', 1, '退勤', ''));
   refused('有給の日に出勤の記録があります: 11/4', {}, shop => shop.paidLeave(ICHIRO, '2026-11-04'));
   refused('承認待ちの申請があります: 11/4', { work: { 4: null } }, shop => shop.paidLeave(ICHIRO, '2026-11-04', 'pending'));
@@ -176,6 +183,18 @@ test('先の月からの昇給を登録した後に、別の項目をその前�
   });
 });
 
+test('同じ月から 2 回変えても（打ち間違いの直しなど）、前の月は、はじめの内容のまま計算する', () => {
+  const shop = createShop();
+  const update = values => assert.equal(shop.admin('staff/update', { staffId: ICHIRO, ...values, payFromMonth: '2026-12' }).success, true);
+  update({ monthlySalary: 720000 }); // 270,000 の打ち間違い
+  update({ monthlySalary: 270000 });
+  update({ transportation: 5000, standardMonthly: 280000 });
+  const before = [260000, 0, 260000, ''];
+  const after = [270000, 5000, 280000, ''];
+  assert.deepEqual(Object.values(termsByMonth(shop)), [before, before, after, after, after]);
+  assert.equal(shop.gas.rows('給与条件の履歴').length, 1);
+});
+
 test('雇用保険の加入も、何月分から変えるかを聞いて、前の月は変える前のまま計算する', () => {
   const shop = november();
   const update = values => shop.admin('staff/update', { staffId: ICHIRO, ...values });
@@ -205,6 +224,13 @@ test('給与条件の履歴に、読み取れない月や金額があれば確�
     shop.addRow(TABLES.payHistory, { staff_id: ICHIRO, transportation: 0, ...wrong });
     hasMessage(shop.payroll('2026-11'), '「給与条件の履歴」シートに、月か金額を読み取れない行があります', 'error');
   }
+  // ほかの人の行の誤りや、手で書いた行の空欄では止めない
+  const shop = november();
+  shop.addRow(TABLES.payHistory, { staff_id: HANAKO, until_month: '11月まで', monthly_salary: '25万円' });
+  shop.addRow(TABLES.payHistory, { staff_id: ICHIRO, until_month: '2026-11', monthly_salary: 250000 });
+  const { issues, slip } = shop.payroll('2026-11');
+  assert.deepEqual(messages({ issues }, 'error'), []);
+  assert.deepEqual([slip.baseSalary, slip.transportation], [250000, 0]);
 });
 
 test('月給・交通費・標準報酬月額を何度変えても、それぞれの月の額で計算する', () => {
