@@ -229,6 +229,33 @@ test('出勤簿シート: 退職した人が入り直しても、前に勤めて
   assert.notDeepEqual(rebuildAll('2026-11-04'), before); // 入社した月からは作り直す
 });
 
+test('出勤簿シート: また入社した人の前に勤めていた月は、残っていた申請・有給の審査では書き直さず、勤怠を直したら作り直す', () => {
+  const late = { staffId: ICHIRO, date: '2026-11-04', type: 'late_arrival', reason: '電車の遅れ', details: { reasonType: 'personal', actualStart: '10:10' } };
+  const shop = createShop({ now: '2026-12-02 12:00' });
+  shop.shift('2026-11', { [NAME]: { 4: '10:00-19:00', 5: '10:00-19:00' } });
+  shop.work('2026-11', ICHIRO, { 4: ['10:10', '19:00'], 5: ['10:00', '19:00'] });
+  assert.equal(shop.staff('paid-leave/request', { staffId: ICHIRO, leaveDate: '2026-11-28' }).success, true);
+  const wait = () => shop.gas.call('attendanceLogRebuildTrigger');
+  const planned = () => hours(shop.gas.values(LOG)[0][7]);
+  wait();
+  assert.equal(planned(), 16);
+  shop.setStaff(ICHIRO, { hire_date: '2026-12-08' });
+  shop.now('2026-12-10 10:00');
+  wait();
+  const before = shop.gas.values(LOG);
+  const { id } = shop.staff('applications/create', late).data;
+  wait();
+  assert.deepEqual(shop.gas.values(LOG), before);
+  assert.equal(shop.admin('applications/reject', { id, rejectionReason: '不要' }).success, true);
+  const [leave] = shop.admin('paid-leave/all').data;
+  assert.equal(shop.admin('paid-leave/update', { requestId: leave.id, status: 'rejected' }).success, true);
+  wait();
+  assert.deepEqual(shop.gas.values(LOG), before);
+  assert.equal(save(shop, { date: '2026-11-05', clockIn: '10:00', clockOut: '20:00' }).success, true);
+  wait();
+  assert.notDeepEqual(shop.gas.values(LOG), before);
+});
+
 test('出勤簿シート: 入社日を後の月に打ち間違えていても、打刻のたびに更新し、入社日を直せば「要確認」が消える', () => {
   const shop = createShop({ now: '2026-11-04 10:00' });
   shop.setStaff(ICHIRO, { hire_date: '2026-12-02' });

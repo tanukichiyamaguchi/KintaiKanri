@@ -301,6 +301,22 @@ test('会社都合の遅刻と個人都合の早退が重なった日は、会�
   assert.deepEqual(result.days, [{ date: '2026-11-04', note: '遅刻60分（会社都合）・早退60分（個人都合）・控除45分' }]);
 });
 
+test('会社都合の遅刻は、10 分以内でも、同じ日の個人都合の早退の控除に混ぜない', () => {
+  // 18:30 に早退した日は、拘束が 8 時間 45 分より短いので休憩が 45 分になる。
+  // 働かなかった時間は「遅刻 ＋ 早退 30 分 − 休憩の差 15 分」で、そこから会社都合の遅刻を除いた 15 分だけを引く
+  const month = (start, reasonType) => november({
+    work: { 4: [start, '18:30'] },
+    applications: [
+      ['late_arrival', 'approved', { reasonType, actualStart: start }],
+      ['early_leave', 'approved', { reasonType: 'personal', actualEnd: '18:30' }],
+    ],
+  }).payroll('2026-11').slip;
+  const amounts = slip => [slip.lateEarlyMinutes, slip.grossPay];
+  assert.deepEqual(amounts(month('10:08', 'company')), [15, 259625]);
+  assert.deepEqual(amounts(month('10:11', 'company')), [15, 259625]);
+  assert.deepEqual(amounts(month('10:11', 'personal')), [26, 259350]);
+});
+
 test('早く来た日に残っている遅刻の申請では、引きも足しもしない', () => {
   const details = { reasonType: 'personal', actualStart: '09:30', actualEnd: '18:30' };
   const { slip } = november({ work: { 4: ['09:30', '18:30'] }, applications: [['late_arrival', 'approved', details]] }).payroll('2026-11');

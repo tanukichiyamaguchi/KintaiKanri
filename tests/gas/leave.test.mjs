@@ -171,7 +171,8 @@ test('入社日を直すと、有給を入社日から数え直し、残日数�
   assert.equal(detail(shop, staffId).hireDate, '2026-12-01');
   // 登録する前に 8 日取っていた → 13 日
   assert.equal(update({ hireDate: '2025-06-01', leaveCheckedFor: '2025-06-01', paidLeaveBalance: 13, paidLeaveBalanceBefore: 0 }).success, true);
-  assert.deepEqual(leaveLedger(shop, staffId), [['付与', '2025-12-01', 10, ''], ['付与', '2026-12-01', 11, ''], ['開始', '2026-12-22', 0, 13]]);
+  assert.deepEqual(leaveLedger(shop, staffId),
+    [['付与', '2025-12-01', 10, ''], ['付与', '2026-12-01', 11, ''], ['調整', '2026-12-22', -8, 13], ['開始', '2026-12-22', 0, 13]]);
   for (const [date, days] of [['2026-12-23', 13], ['2027-12-01', 23], ['2028-12-01', 26], ['2029-12-01', 30], ['2030-12-01', 34]]) {
     shop.now(date + ' 09:00');
     assert.equal(detail(shop, staffId).paidLeaveBalance, days, date);

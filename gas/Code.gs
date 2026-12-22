@@ -1448,7 +1448,7 @@ function clockCore_(body) {
   // 【高速化】以前はここで出勤簿シート（出勤簿_氏名_年月）を同期で作り直していた。
   // 大量の書式操作を伴い打刻の応答を大きく遅くしていたため、「作り直しが必要」と
   // 記録だけして、10 分ごとのトリガーで作り直す方式にした（最大約 10 分遅れで反映）。
-  markAttendanceLogDirty_(staffId, yearMonth);
+  markAttendanceLogDirty_(staffId, yearMonth, true);
   return result;
 }
 
@@ -2030,7 +2030,7 @@ function withDataLock_(fn) {
       // 途中で失敗したときも、それまでに書いた分は反映する
       queue.forEach(function (x) {
         try {
-          markAttendanceLogDirty_(x[0], x[1]);
+          markAttendanceLogDirty_(x[0], x[1], x[2]);
         } catch (e) {
           Logger.log('markAttendanceLogDirty_ failed: ' + (e && e.message ? e.message : e));
         }
@@ -2787,12 +2787,16 @@ function startPaidLeave_(ctx, staff, hireYmd, recount, balance, todayYmd, undo) 
     }));
   });
   recount.grants.forEach(function (g) { entries.push(grantEntry(g, '「開始」の残日数に含まれている')); });
-  // 数え直した日数より多く入れた分は、手で足した日数。記録しないと、付与の残りとみなされて、時効で一緒に消えてしまう
+  // 数え直した日数と違う分は、手で足した日数か、アプリに記録のない日に使った日数。多い分を記録しないと、付与の残りとみなされて、
+  // 時効で一緒に消えてしまう。少ない分も記録する（打ち間違えて、同じ日に直したときに、足した日数とみなさないように）
   //（入社日が未登録の人は、付与分がいくつ入っているか分からないので、入社日を登録したときの数え直しに任せる）
-  if (hireYmd && balance > recount.balance) {
+  const difference = balance - recount.balance;
+  if (hireYmd && difference) {
     entries.push(entry({
-      kind: 'adjust', target_date: todayYmd, days: balance - recount.balance, balance_after: balance,
-      remarks: '入社日から数えた残日数 ' + recount.balance + ' 日より多く入れた分（手で足した日数。時効では消えない）',
+      kind: 'adjust', target_date: todayYmd, days: difference, balance_after: balance,
+      remarks: '入社日から数えた残日数 ' + recount.balance + (difference > 0
+        ? ' 日より多く入れた分（手で足した日数。時効では消えない）'
+        : ' 日より少なく入れた分（このアプリに記録のない日に使った日数）'),
     }));
   }
   entries.push(entry({
@@ -3915,7 +3919,7 @@ function saveAttendanceCore_(body, session) {
   if (!changes.length) return { success: true, data: { saved: 0 } };
 
   // 途中で失敗しても、書いた分が出勤簿シートに反映されるように、書く前に知らせておく（実行はロックを外した後）
-  markAttendanceLogDirty_(staffId, yearMonth);
+  markAttendanceLogDirty_(staffId, yearMonth, true);
   // 勤怠と編集履歴は、全部書けたときだけ残す（勤怠だけが変わって、履歴が残らないことがないように）
   writeAllOrNothing_('勤怠', function (undo) {
     const table = { sheet: sheet, headers: headers };
@@ -5158,17 +5162,21 @@ const ATTENDANCE_LOG_TRIGGER_BUDGET_MS = 4 * 60 * 1000;
  * 書き込みを確定させてから記録するので、トリガーが古いデータで作り直すことはない。
  * 記録やトリガー設置に失敗した場合は、その場で同期で作り直す（従来どおりの動作）。
  * withDataLock_ の中で呼ぶと、ロックを外した後に実行する。
+ *  isAttendance: 打刻・勤怠を変えたとき true。申請や有給だけなら、前に勤めていた月の出勤簿は作り直さない（isPastEmploymentLog_）
  */
-function markAttendanceLogDirty_(staffId, yearMonth) {
+function markAttendanceLogDirty_(staffId, yearMonth, isAttendance) {
   if (!staffId || !yearMonth) return;
   if (LOG_DIRTY_QUEUE_) {
-    LOG_DIRTY_QUEUE_.push([staffId, yearMonth]);
+    LOG_DIRTY_QUEUE_.push([staffId, yearMonth, isAttendance]);
     return;
   }
   // 月初の週の残業（週 44 時間超）は前月の勤怠も使って決まるので、翌月の勤怠があれば翌月分も作り直す
   const next = addMonthsLegal_(yearMonth + '-01', 1).slice(0, 7);
   const nextExists = !!getSpreadsheet().getSheetByName(attendanceSheetName_(Number(next.slice(0, 4)), Number(next.slice(5))));
-  const months = nextExists ? [yearMonth, next] : [yearMonth];
+  const staff = isAttendance || yearMonth >= todayYmd_().slice(0, 7) ? null
+    : readSheetRows_(SHEETS.STAFF_MASTER).find(function (s) { return String(s.staff_id) === String(staffId); });
+  const months = (nextExists ? [yearMonth, next] : [yearMonth]).filter(function (ym) { return !staff || !isPastEmploymentLog_(staff, ym); });
+  if (!months.length) return;
   try {
     // このリクエストで行った書き込みを確定させてから記録する
     SpreadsheetApp.flush();

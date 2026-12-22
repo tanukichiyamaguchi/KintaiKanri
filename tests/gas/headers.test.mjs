@@ -129,6 +129,38 @@ test('1 行目が空になったシートは、記録がないことにして計
   assert.equal(slip().data.slip.netPay, netPay);
 });
 
+test('見出しの行が消されて、記録が 1 行だけ残ったシートも、記録がないことにしないで止める。見出しだけのシートは、行がないとみなす', () => {
+  const shop = fullNovember();
+  const before = month(shop);
+  const { netPay } = shop.payroll('2026-11').slip;
+  for (const sheet of ['給与設定', '保険料率', '給与条件の履歴', '勤怠申請', '有給休暇', '月次提出', '勤怠_202610', '歩合_202611', '税額_202611']) {
+    const table = shop.gas.values(sheet);
+    assert.equal(table.length, 2, sheet);
+    shop.gas.setSheet(sheet, table.slice(1));
+    for (const reply of [month(shop), shop.finalize('2026-11', ICHIRO, netPay)]) {
+      assert.equal(reply.success, false, sheet);
+      assert.match(reply.error, new RegExp(`シート「${sheet}」の 1 行目に、見出し「.*が見つかりません。見出しを元に戻してください`));
+    }
+    shop.gas.setSheet(sheet, table.slice(0, 1));
+    assert.equal(month(shop).success, true, `${sheet} の見出しだけ`);
+    shop.gas.setSheet(sheet, table);
+  }
+  assert.deepEqual(month(shop), before);
+  // 確定した記録が 1 行だけのシートでも、未確定に戻ったことにして、勤怠を変えさせたり、もう一度確定させたりしない
+  assert.equal(shop.finalize('2026-11', ICHIRO, netPay).success, true);
+  const table = shop.gas.values('給与_202611');
+  shop.gas.setSheet('給与_202611', table.slice(1));
+  const edit = shop.admin('attendance/bulk-save', {
+    staffId: ICHIRO, year: 2026, month: 11, editorRole: 'admin', reason: '打刻もれ', rows: [{ date: '2026-11-02', clockIn: '09:00', clockOut: '19:00' }],
+  });
+  for (const reply of [month(shop), shop.finalize('2026-11', ICHIRO, netPay), edit]) assert.match(reply.error, /シート「給与_202611」の 1 行目に、見出し「/);
+  assert.equal(shop.gas.values('給与_202611').length, 1);
+  // 前の版で作られた、見出しだけのシート（足りない列がある）には、列を足して確定できる
+  shop.gas.setSheet('給与_202611', [['スタッフID', '氏名', '月給']]);
+  assert.equal(shop.finalize('2026-11', ICHIRO, netPay).success, true);
+  assert.equal(shop.payroll('2026-11').finalized, true);
+});
+
 test('同じ見出しの列が 2 つあっても、書き込む列と同じ列を読む（変えた内容が、もう一方の列の古い値に戻らない）', () => {
   const shop = createShop();
   const copy = (sheet, name) => {
@@ -233,4 +265,24 @@ test('打刻と勤怠の保存は、関係のない見出しが変わってい�
   assert.deepEqual(shop.gas.rows('編集履歴').map(r => [r['フィールド'], r['旧値（変更）'], r['旧値'], r['新値']]), [
     ['出勤', '', '', '10:00'], ['退勤', '', '', '19:00'], ['休憩分', '', '0', '60'],
   ]);
+});
+
+test('状態の言葉は、日本語でも前の版の英語でも同じに読む。備考などに書いた同じ言葉は、書いたとおりに残す', () => {
+  const shop = createShop();
+  shop.paidLeave(ICHIRO, '2026-12-08', 'pending');
+  shop.paidLeave(ICHIRO, '2026-12-09', 'approved');
+  shop.setCell('有給休暇', 1, '備考', '承認');
+  shop.setCell('有給休暇', 2, 'ステータス', 'approved');
+  assert.deepEqual(shop.admin('paid-leave/all').data.map(r => [r.leaveDate, r.status, r.remarks]),
+    [['2026-12-08', 'pending', '承認'], ['2026-12-09', 'approved', '']]);
+});
+
+test('表の右の、見出しのない列にメモが書いてあっても、行を読み落とさず、同じ給与になる', () => {
+  const shop = fullNovember();
+  const before = month(shop);
+  assert.equal(before.success, true);
+  for (const sheet of Object.keys(PAYROLL_HEADERS)) {
+    shop.gas.evaluate(`{ const s = __book.getSheetByName('${sheet}'); s.getRange(2, s.getLastColumn() + 2).setValue('確認済み'); }`);
+    assert.deepEqual(month(shop), before, sheet);
+  }
 });

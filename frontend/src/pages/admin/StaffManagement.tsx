@@ -306,7 +306,7 @@ function StaffForm({ staff, saving, onClose, onDone }: DialogProps & { staff?: S
     <form onSubmit={handleSubmit} noValidate className="space-y-4">
       <Field
         label="氏名"
-        hint={staff && isChanged('name') && 'シフト表の見出しも、同じ名前に直してください（シフトを名前で読み取っているため）。まだ確定していない過去の月のシフト表の氏名も直してください。古い氏名の出勤簿シートは更新されません。'}
+        hint={staff && isChanged('name') && 'シフト表の見出しも、過去の月の分まで同じ名前に直してください（シフトを名前で読み取っているため）。古い氏名の出勤簿シートは更新されません。'}
       >
         <input value={values.name} onChange={e => set('name', e.target.value)} className="input" placeholder="山田 太郎" />
       </Field>

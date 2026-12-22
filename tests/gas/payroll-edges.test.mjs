@@ -296,6 +296,38 @@ test('変形労働時間制の上限の注意は、週 44 時間 × 30 日 ÷ 7�
   assert.deepEqual([warned('10:00-14:34'), warned('10:00-14:35')], [0, 1]); // 274 分・275 分
 });
 
+test('変形労働時間制: 「有給」「欠勤」とだけ書いた日も、週の枠と月の上限に、1 日の所定労働時間で入れる', () => {
+  // 11/8〜11/14 は月〜土に 8 時間ずつ（週 48 時間）のシフト。11/9（月）を休み、休みの日曜 11/8 に 8 時間働いた
+  const others = [2, 3, 4, 5, 10, 11, 12, 13, 16, 17, 18, 19, 23, 24, 25, 26, 30];
+  const idle = weekdayList('2026-11').filter(d => d !== 9 && !others.includes(d));
+  const month = (cell, leave, { days = [], work = {}, staff } = {}) => {
+    const shop = november({
+      settings: { variableHours: true },
+      shift: { ...fill(idle, '休'), ...fill(days, FULL), 14: FULL, 9: cell },
+      work: { ...fill(idle, null), ...fill(days, WORKED), 8: WORKED, 9: null, 14: WORKED, ...work },
+      applications: [['extra_work', 'approved', {}, 8]],
+    });
+    if (leave) shop.paidLeave(ICHIRO, '2026-11-09');
+    if (staff) shop.setStaff(ICHIRO, staff);
+    return shop.payroll('2026-11');
+  };
+  const pay = ({ slip }) => [slip.overtimeMinutes, slip.extraMinutes, slip.absenceMinutes];
+  // 週の枠は 48 時間。働いたのも 48 時間なので、残業（1.25 倍）ではなく所定外（1 倍）
+  assert.deepEqual(pay(month(FULL, true)), [0, 480, 0]);
+  assert.deepEqual(pay(month('有給', true)), [0, 480, 0]);
+  assert.deepEqual(pay(month('欠勤', false)), [0, 480, 480]);
+  // 11/13 に退職したら、11/14 に残っているシフトは枠に入れない: 枠は 44 時間で、11/8〜11/13 に 48 時間働いたので 4 時間が残業
+  const left = { status: 'inactive', retire_date: '2026-11-13' };
+  assert.deepEqual(pay(month(FULL, false, { work: { 9: WORKED, 14: null }, staff: left })), [240, 480, 0]);
+
+  // 月の上限（11,314 分）との比べ方も同じ: 24 日のシフトは 11,520 分、23 日なら 11,040 分
+  const text = '変形労働時間制の上限';
+  const full = [6, 20, 27, 7, 21];
+  const warned = (cell, leave, days) => about(month(cell, leave, { days }).issues.map(x => [x.level, x.message]), text).length;
+  assert.deepEqual([warned(FULL, true, full), warned('有給', true, full), warned('欠勤', false, full)], [1, 1, 1]);
+  assert.deepEqual([warned(FULL, true, full.slice(1)), warned('有給', true, full.slice(1))], [0, 0]);
+});
+
 test('有給の日の長さが分からないせいで所定外が付いたときだけ、日付を出して知らせる', () => {
   const text = '有給の日を 1 日の所定労働時間で数えたため';
   const pushed = (options, leaveDays) => {

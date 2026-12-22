@@ -241,6 +241,15 @@ test('雇用保険の加入も、何月分から変えるかを聞いて、前�
   assert.equal(shop.admin('staff/detail', {}, { staffId: ICHIRO }).data.payHistory[0].employmentEnrollment, '');
 });
 
+test('社会保険と雇用保険に途中の月から加入しても、その前の月は未加入のまま計算する', () => {
+  const shop = november();
+  shop.setStaff(ICHIRO, { standard_monthly: '未加入', employment_enrollment: '未加入' });
+  assert.equal(shop.admin('staff/update', { staffId: ICHIRO, standardMonthly: 260000, employmentEnrollment: '', payFromMonth: '2026-12' }).success, true);
+  const terms = termsByMonth(shop);
+  assert.deepEqual([terms['2026-11'], terms['2026-12']], [[260000, 0, '未加入', '未加入'], [260000, 0, 260000, '']]);
+  assert.equal(shop.payroll('2026-11').slip.netPay, 245000); // 引くのは税額の 15,000 円だけ
+});
+
 test('読み取れない交通費を直したら、前の月の計算にも直した額を使う（0 円だったことにしない）', () => {
   for (const first of [{ transportation: 8000 }, { monthlySalary: 280000, transportation: 8000 }]) {
     const shop = november({ tax: null });
@@ -361,25 +370,46 @@ test('給与設定: 適用開始月ごとに別の行で残り、前の月は前
 });
 
 test('給与設定: 1 日の所定労働時間を変えた月の最初の週は、前の月の日を、前の月の決まりで数える', () => {
-  // 11/29（日）〜12/5（土）の予定: 「有給」とだけ書いた日 + 8 時間 × 4 日 + 6 時間
+  // 11/29（日）〜12/5（土）の予定: 11/30 と 12/1 は「有給」とだけ書いた日。ほかは 8 時間 × 3 日と、最後の土曜の 6 時間
   const december = settings => {
     const shop = createShop({ now: '2027-01-10 12:00', settings: null });
     settings.forEach(x => assert.equal(shop.settings(x).success, true));
-    shop.shift('2026-11', { '試験 一郎': { 29: '有給', 30: '10:00-19:00' } });
-    shop.paidLeave(ICHIRO, '2026-11-29');
-    shop.work('2026-11', ICHIRO, { 30: ['10:00', '19:00'] });
-    shop.shift('2026-12', { '試験 一郎': { 1: '10:00-19:00', 2: '10:00-19:00', 3: '10:00-19:00', 4: '休', 5: '10:00-16:45' } });
-    shop.work('2026-12', ICHIRO, { 1: ['10:00', '19:00'], 2: ['10:00', '19:00'], 3: ['10:00', '19:00'], 5: ['10:00', '16:45'] });
+    shop.shift('2026-11', { '試験 一郎': { 29: '休', 30: '有給' } });
+    shop.shift('2026-12', { '試験 一郎': { 1: '有給', 2: '10:00-19:00', 3: '10:00-19:00', 4: '10:00-19:00', 5: '10:00-16:45' } });
+    ['2026-11-30', '2026-12-01'].forEach(d => shop.paidLeave(ICHIRO, d));
+    shop.work('2026-12', ICHIRO, { 2: ['10:00', '19:00'], 3: ['10:00', '19:00'], 4: ['10:00', '19:00'], 5: ['10:00', '16:45'] });
     return shop;
   };
-  const extraOf = settings => december(settings).payroll('2026-12').slip.extraMinutes;
+  const timesOf = settings => {
+    const { slip, issues } = december(settings).payroll('2026-12');
+    return [slip.plannedMinutes, slip.extraMinutes, messages({ issues }).filter(m => /有給の日を 1 日の所定労働時間で数えた.*: 12\/5$/.test(m)).length];
+  };
   const [six, eight] = [{ dailyMinutes: 360 }, { effectiveMonth: '2026-12', dailyMinutes: 480 }];
-  assert.equal(extraOf([six, eight]), 0); // 有給の日は 6 時間。合わせてちょうど 44 時間
-  assert.equal(extraOf([eight]), 120); // 11 月分の決まりがなければ、12 月分の決まりで数える
-  // 11 月分の決まりに誤りがあれば、どう数えるか分からないので確定できない
-  const broken = december([eight]);
-  broken.addRow(TABLES.settings, { effective_month: '2026-10', annual_holidays: 10, daily_work_minutes: 480, variable_hours: 'なし' });
-  assert.match(messages({ issues: broken.payroll('2026-12').monthIssues }, 'error').join(), /2026-10 分からの登録.*年間休日数/);
+  assert.deepEqual(timesOf([six, eight]), [2280, 0, 0]); // 6（11 月の有給）+ 8（12 月の有給）+ 24 + 6 = ちょうど 44 時間
+  assert.deepEqual(timesOf([eight]), [2160, 120, 1]); // 11 月分の決まりがなければ、12 月分の決まりで数える
+  // どちらかの月の決まりに誤りがあれば、どう数えるか分からないので確定できない
+  const withBroken = (settings, month) => {
+    const shop = december(settings);
+    shop.addRow(TABLES.settings, { effective_month: month, annual_holidays: 10, daily_work_minutes: 480, variable_hours: 'なし' });
+    return messages({ issues: shop.payroll('2026-12').monthIssues }, 'error').join();
+  };
+  assert.match(withBroken([eight], '2026-10'), /2026-10 分からの登録.*年間休日数/);
+  assert.match(withBroken([six], '2026-12'), /2026-12 分からの登録.*年間休日数/);
+});
+
+test('変形労働時間制をやめた月の最初の週: 前の月の「有給」「欠勤」が 1 日 10 時間でも、所定は 8 時間まで', () => {
+  // 11/29〜12/5 の所定は、11/30 の 8 時間 ＋ 12/1〜4 の 32 時間 ＋ 12/5 の 4 時間で、ちょうど 44 時間
+  for (const cell of ['10:00-21:00', '有給', '欠勤']) {
+    const shop = createShop({ now: '2027-01-10 12:00', settings: null });
+    shop.settings({ annualHolidays: 140, dailyMinutes: 600, variableHours: true });
+    shop.settings({ effectiveMonth: '2026-12' });
+    shop.shift('2026-11', { '試験 一郎': { 30: cell } });
+    if (cell !== '欠勤') shop.paidLeave(ICHIRO, '2026-11-30');
+    shop.shift('2026-12', { '試験 一郎': { ...weekdays('2026-12', '10:00-19:00'), 5: '10:00-14:00' } });
+    shop.work('2026-12', ICHIRO, { ...weekdays('2026-12', ['10:00', '19:00']), 5: ['10:00', '14:00', 0] });
+    const { slip } = shop.payroll('2026-12');
+    assert.deepEqual([slip.extraMinutes, slip.overtimeMinutes, slip.grossPay], [0, 0, 260000], cell);
+  }
 });
 
 test('給与計算の決まり・保険料率・確定の取り消し: 画面を開いた後に内容が変わっていたら、上書きしないで知らせる', () => {
@@ -594,8 +624,12 @@ test('翌月の給与を先に確定した後に、月末の週の勤怠を直�
   assert.equal(finalize(12, '2027-01-25').success, true);
   assert.deepEqual(notices(), []);
   // 翌月のシートの見出しが変えられていても、この月の画面は開ける
-  const [head, ...taxes] = shop.gas.values('税額_202612');
-  shop.gas.setSheet('税額_202612', [['番号', ...head.slice(1)], ...taxes]);
-  assert.equal(notices().length, 1);
-  assert.match(notices()[0], /^\[warning\] 翌月（2026-12）の給与は確定済みですが、今の内容と合っているか確かめられませんでした: シート「税額_202612」/);
+  for (const sheet of ['税額_202612', '給与_202612']) {
+    const table = shop.gas.values(sheet);
+    shop.gas.setSheet(sheet, [['番号', ...table[0].slice(1)], ...table.slice(1)]);
+    assert.deepEqual(notices(), ['[warning] 翌月（2026-12）の確定した給与が、今の内容と合っているか確かめられませんでした: '
+      + `シート「${sheet}」の 1 行目に、見出し「スタッフID」が見つかりません。見出しを元に戻してください`]);
+    shop.gas.setSheet(sheet, table);
+  }
+  assert.deepEqual(notices(), []);
 });

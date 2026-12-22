@@ -245,14 +245,35 @@ test('手で足した有給は、入社日を直しても・在籍に戻して�
   }), expected);
 });
 
-test('スタッフの追加: 計算した残日数より多く入れた分は、手で足した日数として記録する（入社日が未登録の人は記録しない）', () => {
+test('スタッフの追加: 計算した残日数と違う日数を入れたら、その差を「調整」に記録する（入社日が未登録の人は記録しない）', () => {
   const shop = createShop({ now: '2026-09-01 12:00' });
   const add = (name, more) => shop.admin('staff', { name, email: `${more.hireDate || 'none'}@example.com`, password: 'password', ...more });
   assert.equal(add('新人 三郎', { hireDate: '2026-01-10', paidLeaveBalance: 13, leaveCheckedFor: '2026-01-10' }).success, true);
   assert.deepEqual(ledgerRows(shop, '調整'), [['2026-09-01', 3]]);
   assert.equal(add('新人 四郎', { paidLeaveBalance: 13 }).success, true);
   assert.equal(add('新人 五郎', { hireDate: '2026-01-11', paidLeaveBalance: 9, leaveCheckedFor: '2026-01-11' }).success, true);
-  assert.deepEqual(ledgerRows(shop, '調整'), [['2026-09-01', 3]]);
+  assert.deepEqual(ledgerRows(shop, '調整'), [['2026-09-01', 3], ['2026-09-01', -1]]);
+  assert.equal(add('新人 六郎', { hireDate: '2026-01-12', paidLeaveBalance: 10, leaveCheckedFor: '2026-01-12' }).success, true);
+  assert.equal(ledgerRows(shop, '調整').length, 2); // 計算したとおりなら、記録しない
+});
+
+test('数え直しの確認で残日数を打ち間違えて、同じ日に直しても、時効で消える日数は変わらない', () => {
+  // 2024-07-01 に入社した人の 2026-12-10: 2025-01-01 の 10 日（2027-01-01 に時効）＋ 2026-01-01 の 11 日 = 21 日
+  const after = (typed, corrected) => {
+    const shop = createShop({ now: '2026-12-10 12:00' });
+    shop.setStaff(ICHIRO, { hire_date: '2026-01-14', paid_leave_balance: 0 });
+    overview(shop);
+    confirmLeave(shop, { hireDate: '2024-07-01' }, typed);
+    if (corrected !== undefined) assert.equal(saveBalance(shop, corrected).success, true);
+    shop.now('2027-01-01 09:00');
+    return [overview(shop).balance, ...ledgerRows(shop, '失効').map(r => r[1])];
+  };
+  assert.deepEqual(after(21), [23, -10]); // 21 − 10 ＋ 12
+  assert.deepEqual(after(11, 21), [23, -10]);
+  assert.deepEqual(after(18), [23, -7]); // 登録する前に 3 日使っていた: 18 − 7 ＋ 12
+  assert.deepEqual(after(16, 18), [23, -7]);
+  assert.deepEqual(after(25), [27, -10]); // 手で足した 4 日は消えない
+  assert.deepEqual(after(16, 25), [27, -10]);
 });
 
 test('付与日に手で足した有給も、付与分と一緒に時効で消えない', () => {
