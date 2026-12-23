@@ -685,20 +685,23 @@ function payrollInputsOf_(src, staffId) {
   const problems = [];
   const taxes = src.taxes.filter(isMine);
   const tax = taxes[0] || {};
-  const taxEntered = isYen_(tax.income_tax) && isYen_(tax.resident_tax)
-    && (!tax.year_end_adjustment || Number.isInteger(tax.year_end_adjustment));
+  const taxEntered = isYen_(tax.income_tax) && isYen_(tax.resident_tax);
   if (!taxEntered) problems.push('所得税・住民税が入力されていません（0 以上の数字で入れてください）');
+  // 画面では「なし」に見えるので、入れ直すように知らせる
+  const adjustmentReadable = !tax.year_end_adjustment || Number.isInteger(tax.year_end_adjustment);
+  if (!adjustmentReadable) problems.push('年末調整の過不足が、円単位の数字ではありません。税額の画面で、年末調整も入力し直してください');
   if (taxes.length > 1) problems.push(taxSheetName_(src.year, src.month) + ' に、同じ人の行が 2 行以上あります。税額を入力し直してください');
   const incentives = src.incentives.filter(isMine).map(function (r) {
     if (!isYen_(r.amount)) problems.push('歩合の金額が、円単位の数字ではありません: ' + r.item_name);
-    return { name: String(r.item_name || '歩合'), amount: safeNumber_(r.amount, 0) };
+    // 読み取れない金額は null（画面では空欄になり、入れ直すまで保存できない）
+    return { name: String(r.item_name || '歩合'), amount: isYen_(r.amount) ? r.amount : null };
   });
   return {
     problems: problems,
     // 税額を調べたときの「社会保険料を引いた後の額」
     taxedAmount: tax.taxable_amount,
     values: {
-      entered: taxEntered,
+      entered: taxEntered && adjustmentReadable,
       incentives: incentives,
       incomeTax: safeNumber_(tax.income_tax, 0),
       residentTax: safeNumber_(tax.resident_tax, 0),
@@ -885,7 +888,7 @@ function calculatePayroll_(src, staff) {
 
   // --- 金額 ---
   const slip = Object.assign({ staffId: String(staff.staff_id), name: String(staff.name) }, time, {
-    incentiveDetail: input.incentives.map(function (x) { return x.name + ' ' + formatYen_(x.amount) + '円'; }).join('、'),
+    incentiveDetail: input.incentives.map(function (x) { return x.name + ' ' + (x.amount === null ? '読み取れない金額' : formatYen_(x.amount) + '円'); }).join('、'),
   });
   if (canCalculate && employedDays > 0) {
     if (employedDays < days.length) {
@@ -1414,6 +1417,9 @@ function yenInput_(value, label, allowMinus) {
   return n;
 }
 
+// 歩合の保存が途中で止まったときに残る行の項目名（この行がある間は確定できない）
+const INCENTIVE_STOPPED_NAME = '保存が途中で止まりました。歩合を入力し直してください';
+
 /**
  * その月の税額・年末調整か、歩合を保存する（送られたほうだけ。歩合は送られた内容に置き換える）。
  * 所得税は歩合を足した後の額で決まるので、画面では歩合 → 税額の順に入力する。
@@ -1446,6 +1452,8 @@ function handleSavePayrollInputs(body) {
     const incentives = Array.isArray(body.incentives) && body.incentives.map(function (x) {
       const name = String(x.name || '').trim();
       if (!name) throw new Error('歩合の項目名を入力してください');
+      // 前の歩合が消えたまま、この行だけを保存して確定できてしまわないように
+      if (name === INCENTIVE_STOPPED_NAME) throw new Error('「' + name + '」の行を、正しい歩合に書き換えるか、消してから保存してください');
       return { staff_id: staff.staff_id, name: textCell_(staff.name), item_name: textCell_(name), amount: yenInput_(x.amount, name), remarks: '' };
     });
 
@@ -1469,7 +1477,7 @@ function handleSavePayrollInputs(body) {
       if (tax) replaceRows(taxSheetName_(src.year, src.month), TAX_HEADERS, [tax], null, undo); // 税額は、行がなければ確定できない
       if (incentives && (incentives.length || src.incentives.some(isMine))) {
         replaceRows(incentiveSheetName_(src.year, src.month), INCENTIVE_HEADERS, incentives, {
-          staff_id: staff.staff_id, name: textCell_(staff.name), item_name: '保存が途中で止まりました。歩合を入力し直してください',
+          staff_id: staff.staff_id, name: textCell_(staff.name), item_name: INCENTIVE_STOPPED_NAME,
           amount: WRITING_MARK + '（' + new Date().toISOString() + '）', // 数字ではないので、残っている間は確定できない
         }, undo);
       }

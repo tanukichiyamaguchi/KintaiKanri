@@ -151,8 +151,8 @@ function currentApplication(apps: Application[], kind: ApplicationType): Applica
     .sort((a, b) => priority[a.status] - priority[b.status] || (a.submittedAt < b.submittedAt ? 1 : -1))[0];
 }
 
-/** 申請が承認された後に、時刻を変えたか休憩を短くしたときの知らせ。 */
-function changedAfterApproval(apps: Application[], row: BulkAttendanceRow): string | undefined {
+/** 申請が承認された後に、時刻を変えたか休憩を短くしたときの知らせ。読み取れない休憩は 0 分で届くので、比べない。 */
+function changedAfterApproval(apps: Application[], row: BulkAttendanceRow, isBreakUnreadable: boolean): string | undefined {
   for (const { type, status, details } of apps) {
     if (status !== 'approved') continue;
     const start = formatTimeOfDay(details.actualStart);
@@ -161,7 +161,8 @@ function changedAfterApproval(apps: Application[], row: BulkAttendanceRow): stri
       return `承認された${APPLICATION_TYPE_LABEL[type]}の申請の時刻（${start || '?'} - ${end || '?'}）と違います`;
     }
     // 短くした分は、承認されていない残業になる
-    if (type === 'break_deviation' && hasBothTimes(row) && row.breakMinutesIsManual && row.breakMinutes < (details.actualBreak ?? 0)) {
+    if (type === 'break_deviation' && !isBreakUnreadable && hasBothTimes(row) && row.breakMinutesIsManual
+      && row.breakMinutes < (details.actualBreak ?? 0)) {
       return `承認された休憩相違の申請の休憩（${details.actualBreak}分）より短くなっています`;
     }
   }
@@ -247,7 +248,7 @@ export function AttendancePage() {
       const shift = shiftList.find(s => s.date === date);
       const diff = detectShiftDiff(date, shift, row.clockIn, row.clockOut, row.breakMinutes, row.breakMinutesIsManual);
       // 休憩を直すまでは、差異を比べられない（サーバーは 0 分として返す）
-      const isBreakUnreadable = !!record?.breakIsUnreadable && row.breakMinutesIsManual && row.breakMinutes === saved.breakMinutes;
+      const isBreakUnreadable = !!(record?.breakIsUnreadable && row.breakMinutesIsManual && row.breakMinutes === saved.breakMinutes);
       // これから来る日と、有給の申請が承認待ちの日は、まだ欠勤とはいえない
       const isAbsenceUnknown = diff.kinds.includes('absence') && (date >= today || shift?.paidLeavePending);
       return {
@@ -562,7 +563,7 @@ export function AttendancePage() {
                     isBreakUnreadable && '休憩の分数を読み取れません',
                     row.clockIn && row.clockOut && row.clockOut < row.clockIn && row.clockOut <= '05:00' && '翌日の退勤として計算します',
                     shift?.isPaidLeave && row.clockIn && '有給の日に出勤の記録があります',
-                    changedAfterApproval(apps, row),
+                    changedAfterApproval(apps, row, isBreakUnreadable),
                   ].filter(Boolean);
                   // シフトの時刻で埋めるのは、まだ入っていない欄だけ（打刻した時刻は変えない）
                   const canFillShift = canEdit && date <= today && !hasBothTimes(row)
@@ -773,7 +774,8 @@ export function AttendancePage() {
       <ResultToast
         message={showSubmitModal ? null : message} // 提出の確認の窓が開いている間は、窓の中に出す
         setMessage={setMessage}
-        reloadError={data && (monthError ? `${monthError}（取得できるまで、入力と提出はできません）` : staffList.error)}
+        // スタッフの一覧だけの失敗は、入力の妨げにならない。保存のエラーと 2 つ重なると末尾のボタンが隠れるので、エラーを閉じてから出す
+        reloadError={data && (monthError ? `${monthError}（取得できるまで、入力と提出はできません）` : message?.type === 'error' ? '' : staffList.error)}
         onReload={reloadAll}
       />
 

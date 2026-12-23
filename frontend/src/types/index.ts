@@ -400,7 +400,7 @@ export interface PayrollIssue {
 
 export interface PayrollIncentive {
   name: string;
-  amount: number;
+  amount: number | null; // null は、シートの金額を読み取れないとき
 }
 
 export interface PayrollItem {

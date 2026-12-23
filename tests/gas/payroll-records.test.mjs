@@ -603,6 +603,12 @@ test('歩合・税額の保存の途中で書き込みに失敗しても、前�
       if (!isStopped) return;
       stopped++;
       assert.equal(shop.finalize('2026-11').success, false, at);
+      // 途中で止まった印の行は、金額を入れただけでは保存できない（前の歩合が消えたまま確定できてしまわないように）
+      const mark = now.inputs.incentives.find(x => x.amount === null);
+      if (mark) {
+        const kept = shop.admin('payroll/inputs', { year: 2026, month: 11, staffId: ICHIRO, before: now.inputs, incentives: [{ ...mark, amount: 0 }] });
+        assert.match(kept.error, /^「保存が途中で止まりました.*」の行を、正しい歩合に書き換えるか、消してから保存してください$/, at);
+      }
       assert.equal(save(now.inputs).success, true, at);
       assert.equal(amounts(), saved, at);
     });

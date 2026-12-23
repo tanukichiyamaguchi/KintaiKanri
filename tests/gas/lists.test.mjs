@@ -170,7 +170,9 @@ test('中身を消しただけの空の行は、一覧にも件数にも入れ�
   const before = lists();
   assert.ok(before.every(r => r.success));
   for (const sheet of ['スタッフマスター', '管理者', '勤怠申請', '有給休暇', '希望休申請', '月次提出', '有給付与履歴', '勤怠_202611', '勤怠_202612']) {
-    const [head, ...rows] = shop.gas.values(sheet);
+    const [head, ...table] = shop.gas.values(sheet);
+    // ハッシュは「+」で始まることがある。数式とみなされないように、文字として書き直す
+    const rows = table.map(row => row.map((v, i) => (v && /ハッシュ|ソルト/.test(head[i]) ? `'${v}` : v)));
     shop.gas.setSheet(sheet, [head, head.map(() => ''), head.map((_, i) => (i === 1 ? ' ' : '')), ...rows]);
   }
   assert.deepEqual(lists(), before);

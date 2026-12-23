@@ -210,7 +210,7 @@ function PayrollDetail({ item, yearMonth, payDate, canOperate, canFinalize, onOp
         <div className="list-group">
           <InputRow
             step="1. 歩合"
-            value={inputs.incentives.length ? inputs.incentives.map(x => `${x.name} ${formatCurrency(x.amount)}`).join('・') : 'なし'}
+            value={inputs.incentives.length ? inputs.incentives.map(x => `${x.name} ${x.amount === null ? '（金額を読み取れません）' : formatCurrency(x.amount)}`).join('・') : 'なし'}
             onClick={() => onOpen({ kind: 'incentive', item })}
             disabled={!canOperate}
           />

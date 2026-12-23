@@ -31,23 +31,31 @@ const FAULTS = `
   };`;
 
 /**
- * run() の途中の読み書きを 1 か所ずつ、全部の場所で失敗させる。どこで失敗しても、state() の 1 つずつが
- * 「変わる前」か「変わった後」のどちらかにそろっていて、もう一度行えば「変わった後」になること。
- *  state: 今のデータを文字列にして、配列で返す。2 つ（2 人分）なら、片方の失敗で、もう片方を止めないことも確かめる
- * 戻り値: { errors: 1 か所ずつ失敗させたときの、画面に返した文, runWithFault }
+ * シートを今の内容に戻してから、failAt 回目の読み書きから times 回だけ失敗させて run() を行う関数を返す。
+ * isDone は、run() がそこまで読み書きせずに終わったとき true
  */
-export function failEverywhere(shop, run, state) {
-  const errors = [];
-  const results = new Set(); // 1 つずつの、変わったかどうか
+export function faultRunner(shop, run) {
   shop.admin('staff'); // 先にログインしておく
   shop.gas.evaluate(FAULTS);
-  const runWithFault = (failAt, times = 1) => {
+  return (failAt, times = 1) => {
     shop.gas.evaluate(`__restore(); __fault = { count: 0, failAt: ${failAt}, times: ${times} }`);
     const res = run();
     const count = shop.gas.evaluate('__fault.count');
     shop.gas.evaluate('__fault.times = 0');
     return { res, isDone: count < failAt };
   };
+}
+
+/**
+ * run() の途中の読み書きを 1 か所ずつ、全部の場所で失敗させる。どこで失敗しても、state() の 1 つずつが
+ * 「変わる前」か「変わった後」のどちらかにそろっていて、もう一度行えば「変わった後」になること。
+ *  state: 今のデータを文字列にして、配列で返す。2 つ（2 人分）なら、片方の失敗で、もう片方を止めないことも確かめる
+ * 戻り値: { errors: 1 か所ずつ失敗させたときの、画面に返した文, runWithFault: faultRunner の関数 }
+ */
+export function failEverywhere(shop, run, state) {
+  const errors = [];
+  const results = new Set(); // 1 つずつの、変わったかどうか
+  const runWithFault = faultRunner(shop, run);
   const before = state();
   runWithFault(1, 0);
   const after = state();

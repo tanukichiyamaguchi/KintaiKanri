@@ -412,7 +412,8 @@ function StaffForm({ staff, saving, onClose, onDone }: DialogProps & { staff?: S
 
       {leaveCheck && (
         <Notice type="warning">
-          <p className="font-semibold">まだ保存していません</p>
+          {/* 保存を押した後のエラーでは、保存できたか分からないこともある（返事だけが届かないとき） */}
+          {!error && <p className="font-semibold">まだ保存していません</p>}
           <p className="whitespace-pre-line">{leaveCheck.message}</p>
         </Notice>
       )}

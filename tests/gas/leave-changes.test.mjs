@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createShop, weekdays, ICHIRO, HANAKO } from './shop.mjs';
-import { failEverywhere } from './faults.mjs';
+import { failEverywhere, faultRunner } from './faults.mjs';
 
 const NAME = '試験 一郎';
 const HANAKO_NAME = '見本 花子';
@@ -635,20 +635,23 @@ test('数字ではない有給残日数を、2 人の管理者が同時に直し
   assert.equal(cell(shop), 15);
 });
 
-test('有給残日数が数字ではない間、スタッフの申請は「日数が足りない」とせずに断る。希望休だけなら送信できる', () => {
+test('有給残日数が数字ではない間、スタッフの申請は「日数が足りない」とせずに断る。新しい有給の日を外せば、希望休は送信できる', () => {
   const shop = tenDaysShop();
+  const send = (paidLeaveDates, offDays = ['2027-03-01']) => shop.staff('shift-requests/submit', {
+    staffId: ICHIRO, targetYearMonth: '2027-03', remarks: '', offDays: offDays.map(date => ({ date, status: 'pending' })), paidLeaveDates,
+  });
+  const requested = () => shop.admin('paid-leave/all').data.map(r => [r.leaveDate, r.status]);
+  assert.equal(send(['2027-03-05'], []).success, true); // 前に出した申請
   shop.setStaff(ICHIRO, { paid_leave_balance: '15日' });
   assert.equal(request(shop, '2026-12-25').error, '有給の日数を確かめているところのため、いまは有給を申請できません。管理者に相談してください。');
-  const send = paidLeaveDates => shop.staff('shift-requests/submit', {
-    staffId: ICHIRO, targetYearMonth: '2027-03', remarks: '', offDays: [{ date: '2027-03-01', status: 'pending' }], paidLeaveDates,
-  });
-  assert.equal(send(['2027-03-02']).error,
-    '有給の日数を確かめているところのため、いまは有給を申請できません（有給の日を外せば、希望休は送信できます）。管理者に相談してください。');
-  assert.equal(send([]).success, true);
+  assert.equal(send(['2027-03-02', '2027-03-05']).error,
+    '有給の日数を確かめているところのため、いまは有給を申請できません（新しく選んだ有給の日だけを外せば、希望休は送信できます）。管理者に相談してください。');
+  assert.equal(send(['2027-03-05']).success, true);
+  assert.deepEqual(requested(), [['2027-03-05', 'pending']]);
   // 数字なら、足りないと知らせる（日数は見せない）
   shop.setStaff(ICHIRO, { paid_leave_balance: 0 });
   assert.equal(request(shop, '2026-12-25').error, '有給の日数が足りないため申請できません。管理者に相談してください。');
-  assert.equal(send(['2027-03-02']).error, '有給の日数が足りないため、選んだ日をすべては申請できません。管理者に相談してください。');
+  assert.equal(send(['2027-03-02', '2027-03-05']).error, '有給の日数が足りないため、選んだ日をすべては申請できません。管理者に相談してください。');
 });
 
 // ---- ホームとメニュー ----
@@ -811,6 +814,24 @@ test('有給の自動の処理の途中で書き込みに失敗しても、記�
   granting.now('2028-07-14 09:00');
   checkBalanceFailures(granting, () => granting.gas.call('ensurePaidLeaveGrantsCurrent_'), both).runWithFault(1, 0);
   assert.deepEqual([cell(granting), cell(granting, HANAKO)], [23, 26]);
+});
+
+test('シフト表の「有給」が同じ人に 2 日あり、1 日目が書けたか分からないまま失敗しても、次の反映で、時効で消えた日数まで正しくなる', () => {
+  // 時効の後に、その前の日が 2 日「有給」になった（消えるはずだった 5 日のうち、2 日は使った日になる）
+  const shop = lapsedShop();
+  shop.shift('2026-09', { [NAME]: { 28: '有給', 29: '有給' } });
+  const sync = () => shop.gas.call('ensureShiftPaidLeaveSynced_', true);
+  const runWithFault = faultRunner(shop, sync);
+  let marked = 0;
+  for (const times of [1, 4, 5, 6, Infinity]) {
+    for (let failAt = 1; !runWithFault(failAt, times).isDone; failAt++) {
+      sync(); // 10 分後の反映
+      const isMarked = /^書き込みの途中（もとは \d+ 日）$/.test(cell(shop)); // 数え直すまで、何も書かない
+      if (isMarked) marked++;
+      else assert.deepEqual([cell(shop), lapseRow(shop)['日数']], [23, -3], `${failAt} 回目の読み書きから ${times} 回失敗したとき`);
+    }
+  }
+  assert.ok(marked > 0);
 });
 
 test('スタッフの保存・希望休の画面からの有給も、途中で書き込みに失敗したら元に戻す', () => {

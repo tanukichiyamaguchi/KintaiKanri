@@ -312,8 +312,9 @@ test('シートに直接入力された誤りがあれば、0 円や古い率で
     sheet[1][sheet[0].indexOf(column)] = value;
     shop.gas.setSheet('税額_202611', sheet);
   });
-  for (const column of ['所得税', '住民税', '年末調整']) assert.match(taxCell(column, '5,000円'), /所得税・住民税が入力されていません/);
-  assert.match(taxCell('住民税', ''), /所得税・住民税が入力されていません/);
+  for (const column of ['所得税', '住民税']) assert.match(taxCell(column, '5,000円'), /^所得税・住民税が入力されていません/);
+  assert.match(taxCell('住民税', ''), /^所得税・住民税が入力されていません/);
+  assert.match(taxCell('年末調整', '5,000円'), /^年末調整の過不足が、円単位の数字ではありません。税額の画面で、年末調整も入力し直してください$/);
   // 「4.925%」と入れると、セルの値は 0.04925 になる
   assert.match(problems(shop => shop.addRow(TABLES.rates, {
     effective_date: '2026-11', health_insurance_rate: 0.04925, child_support_rate: 0.115, nursing_insurance_rate: 0.81,
@@ -327,6 +328,25 @@ test('シートに直接入力された誤りがあれば、0 円や古い率で
     effective_month: '2026-10', annual_holidays: '105日', daily_work_minutes: 480, variable_hours: 'なし',
   })), /年間休日数は/);
   assert.match(problems(shop => shop.setStaff(ICHIRO, { transportation: '15,000円' })), /交通費が、円単位の数字ではありません/);
+});
+
+test('歩合・年末調整の金額を読み取れないときは、画面に 0 円と返さない（そのまま保存して、0 円で確定しないように）', () => {
+  const shop = createShop();
+  normalNovember(shop);
+  for (const amount of ['7,000円', '']) shop.addRow(TABLES.incentives, { staff_id: ICHIRO, item_name: '店販', amount });
+  const table = shop.gas.values('税額_202611').map(row => [...row]);
+  table[1][table[0].indexOf('年末調整')] = '5,000円';
+  shop.gas.setSheet('税額_202611', table);
+  const { inputs, slip } = shop.payroll('2026-11');
+  assert.deepEqual([inputs.incentives, inputs.entered], [[{ name: '店販', amount: null }, { name: '店販', amount: null }], false]);
+  assert.equal(slip.incentiveDetail, '店販 読み取れない金額、店販 読み取れない金額');
+  const save = values => shop.admin('payroll/inputs', { year: 2026, month: 11, staffId: ICHIRO, before: shop.payroll('2026-11').inputs, ...values });
+  assert.equal(save({ incentives: inputs.incentives }).error, '店販は、1 円単位の数字で入力してください');
+  assert.equal(save({ incentives: [{ name: '店販', amount: 7000 }] }).success, true);
+  assert.equal(save({ incomeTax: 5000, residentTax: 10000, yearEndAdjustment: 5000 }).success, true);
+  const fixed = shop.payroll('2026-11');
+  assert.deepEqual(fixed.issues.filter(i => i.level === 'error'), []);
+  assert.deepEqual([fixed.slip.incentiveDetail, fixed.slip.incentive, fixed.slip.yearEndAdjustment], ['店販 7,000円', 7000, 5000]);
 });
 
 test('歩合: 名前つきで足し、残業があれば割増も付ける。入れ直しても二重にならない', () => {

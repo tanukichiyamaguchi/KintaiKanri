@@ -1,7 +1,7 @@
 // 打刻と出勤簿の保存の、細かい場合のテスト。期待値は手計算。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createShop, normalNovember, weekdays, ICHIRO, HANAKO } from './shop.mjs';
+import { createShop, hasMessage, normalNovember, weekdays, ICHIRO, HANAKO } from './shop.mjs';
 import { failEverywhere } from './faults.mjs';
 
 const NAME = '試験 一郎';
@@ -291,6 +291,34 @@ test('保存: シートに「10時」のような文字が入っている日も�
     assert.deepEqual([row['出勤'].slice(11), row['退勤'].slice(11), row['実労働分']], ['10:00', '19:00', 480]);
   }
   assert.deepEqual(history(shop).filter(r => r['フィールド'] === '出勤').map(r => r['旧値']), ['10時', '１０：００']);
+});
+
+test('保存: 休憩の分数を読み取れない日は、時刻だけを直しても 0 分にしない。休憩を空にするか、入れ直せば保存できる', () => {
+  const day = { date: '2026-12-09', clockIn: '10:00', clockOut: '19:00', breakMinutes: 0, breakMinutesIsManual: true, remarks: '' };
+  const auto = { breakMinutes: 60, breakMinutesIsManual: false };
+  // 「1:00」と入れたセルは、時刻になる
+  for (const [cell, old] of [['60分', '60分'], ['なし', 'なし'], ['1:00', '01:00']]) {
+    for (const send of [save, adminSave]) {
+      const shop = createShop();
+      shop.work('2026-12', ICHIRO, { 9: ['10:00', '19:00', 60, '', true] });
+      shop.setCell('勤怠_202612', 1, '休憩分', cell);
+      const kept = JSON.stringify([shop.gas.values('勤怠_202612'), history(shop)]);
+      assert.equal(send(shop, [{ ...day, clockOut: '19:05', before: day }]).error,
+        '12/9: 休憩の分数を読み取れません。休憩の欄を空にして保存してください（自動の分数と違うときは、その後で入れ直してください）');
+      assert.equal(JSON.stringify([shop.gas.values('勤怠_202612'), history(shop)]), kept);
+      hasMessage(shop.payroll('2026-12'), '休憩の分数を読み取れません: 12/9', 'error');
+
+      assert.deepEqual(send(shop, [{ ...day, ...auto, clockOut: '19:05', before: day }]).data, { saved: 1 });
+      const row = dayOf(shop, 9);
+      assert.deepEqual([row['退勤'], row['休憩分'], row['休憩手動'], row['実労働分']], ['2026-12-09 19:05', 60, false, 485]);
+      assert.deepEqual(history(shop).map(r => [r['フィールド'], r['旧値'], r['新値']]), [['退勤', '19:00', '19:05'], ['休憩分', old, '60']]);
+    }
+  }
+  const shop = createShop();
+  shop.work('2026-12', ICHIRO, { 9: ['10:00', '19:00', 60, '', true] });
+  shop.setCell('勤怠_202612', 1, '休憩分', '30分');
+  assert.deepEqual(save(shop, [{ ...day, clockOut: '19:05', breakMinutes: 30, before: day }]).data, { saved: 1 });
+  assert.deepEqual([dayOf(shop, 9)['休憩分'], dayOf(shop, 9)['休憩手動']], [30, true]);
 });
 
 test('シートに文字で書いた時刻（10:00・9:30）や、日付に変わった備考（12/8）も、画面の値としてそのまま読み、直せる', () => {

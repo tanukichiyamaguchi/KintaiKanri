@@ -10,7 +10,7 @@ const WEEKLY_HOURS = 44; // Beauty industry special measure
 
 // このコードのバージョン。Apps Script に最新コードが反映されているかを
 // メニュー「コードのバージョンを確認」で確認するための目印。
-const CODE_VERSION = '2026-12-23.1 (給与計算を作り直し: 残業は 1 日 8 時間超・週 44 時間超、令和 8 年度の保険料率、確定と給与明細 / 給与と管理者の操作はサーバーでもログインを確認 / 勤怠の休憩・実働はサーバーで計算し、修正の履歴を残す / 出勤簿に備考（有給・欠勤・遅刻など）を表示 / 有給の自動付与・シフト表の「有給」の自動登録・年 5 日の有給のお知らせ)';
+const CODE_VERSION = '2026-12-23.2 (給与計算を作り直し: 残業は 1 日 8 時間超・週 44 時間超、令和 8 年度の保険料率、確定と給与明細 / 勤怠の休憩・実働はサーバーで計算し、修正の履歴を残す / 出勤簿に備考（有給・欠勤・遅刻など）を表示 / 有給の自動付与・シフト表の「有給」の自動登録・年 5 日の有給のお知らせ)';
 
 // 月次出勤簿の提出期限: 毎月 7 日（前月分の出勤簿）。過ぎても打刻はできる
 const MONTHLY_SUBMISSION_DEADLINE_DAY = 7;
@@ -2425,7 +2425,7 @@ function planPaidLeaveSync_(staff, targetYearMonth, requestedDates) {
   }).length;
   const limit = balance - pendingOther;
   if (pendingInMonthAfter > Math.max(limit, pendingInMonthNow)) {
-    return { ok: false, error: paidLeaveShortError_(staff, '有給の日数が足りないため、選んだ日をすべては申請できません', '（有給の日を外せば、希望休は送信できます）') };
+    return { ok: false, error: paidLeaveShortError_(staff, '有給の日数が足りないため、選んだ日をすべては申請できません', '（新しく選んだ有給の日だけを外せば、希望休は送信できます）') };
   }
   return { ok: true, ctx: ctx, desired: desired, toAppend: toAppend, toDelete: toDelete };
 }
@@ -3527,7 +3527,7 @@ function shiftPaidLeaveToRegister_(staff, todayYmd) {
 
 /**
  * シフト表の「有給」を有給の記録に反映する（登録・取り消し）。呼ぶ側でロックを取ること。
- * 1 日分ずつ書き、書けなかった日（元に戻してある）は skipped に入れて次の日へ進む（次に反映するときに、もう一度行う）。
+ * 1 日分ずつ書き、書けなかった日は skipped に入れて次の人へ進む（その人の残りの日も、次に反映するときに行う）。
  * 戻り値: { registered: [], cancelled: [], skipped: [], repaired: [] }（各要素 { staffId, name, date, reason? }）
  */
 function syncShiftPaidLeave_(todayYmd) {
@@ -3553,6 +3553,8 @@ function syncShiftPaidLeave_(todayYmd) {
     } catch (e) {
       Logger.log('syncShiftPaidLeave_: ' + item.staffId + ' ' + item.date + ' failed: ' + (e && e.message ? e.message : e));
       reason = String(e && e.message ? e.message : e);
+      // 読んである記録が、シートと違うかもしれない。この人の残りの日は、次に反映するときに読み直してから行う
+      delete staffById[item.staffId];
     }
     if (reason) result.skipped.push(Object.assign({ reason: reason }, item));
     else done.push(item);
@@ -3564,7 +3566,8 @@ function syncShiftPaidLeave_(todayYmd) {
   //    年を 1 つずらすと範囲に入り、その日がシフト表で「有給」なら、日付の年だけを直す
   //    （残日数はすでに 1 日引いてあるので変えない）。同じ日の希望休は取り消す。
   ctx.rows.forEach(function (r) {
-    if (r.status !== 'approved' || r.remarks.indexOf(SHIFT_PAID_LEAVE_MARK) !== 0) return;
+    const st = staffById[r.staffId];
+    if (!st || r.status !== 'approved' || r.remarks.indexOf(SHIFT_PAID_LEAVE_MARK) !== 0) return;
     if (!r.date || !r.approvedDate || isInShiftSyncWindow_(r.date, r.approvedDate)) return;
     [1, -1].some(function (dy) {
       const fixed = String(Number(r.date.slice(0, 4)) + dy) + r.date.slice(4);
@@ -3576,8 +3579,7 @@ function syncShiftPaidLeave_(todayYmd) {
       });
       if (taken) return false;
       const note = SHIFT_PAID_LEAVE_MARK + '（日付の年を修正: ' + r.date + ' → ' + fixed + '）';
-      const st = staffById[r.staffId];
-      if (!record({ staffId: r.staffId, name: st ? st.name : '', from: r.date, date: fixed }, result.repaired, function () {
+      if (!record({ staffId: r.staffId, name: st.name, from: r.date, date: fixed }, result.repaired, function () {
         writePaidLeave_(function (undo) { updateRowWithUndo_(ctx, r, { leave_date: fixed, remarks: note }, undo); });
       })) return true;
       try {
@@ -3943,6 +3945,14 @@ function saveAttendanceCore_(body, session) {
     }
     // 前の版の画面は、before を付けずに 1 か月分を送る。画面を開いた後に管理者が直した日まで、古い内容に戻してしまうので断る
     if (!before && current && body.rows.length >= 28) return { success: false, error: 'アプリが新しくなりました。画面を読み込み直してください' };
+    // 読み取れない休憩（「60分」のような文字）は、画面では 0 分に見える。時刻だけを直した保存で、0 分に変えない
+    const unreadableBreak = old.breakMinutesIsManual && isNaN(attendanceFacts_(current).sheetBreak) ? formatTimeOnly_(current.break_minutes) : '';
+    if (unreadableBreak && !sameWork && next.breakMinutesIsManual && next.breakMinutes === old.breakMinutes) {
+      return {
+        success: false,
+        error: shortDate_(date) + ': 休憩の分数を読み取れません。休憩の欄を空にして保存してください（自動の分数と違うときは、その後で入れ直してください）',
+      };
+    }
     const error = attendanceInputError_(next, date);
     if (error) return { success: false, error: shortDate_(date) + ': ' + error };
 
@@ -3963,7 +3973,7 @@ function saveAttendanceCore_(body, session) {
         source: 'manual',
       });
       edited.unshift(['clock_in', old.clockIn, next.clockIn], ['clock_out', old.clockOut, next.clockOut],
-        ['break_minutes', String(old.breakMinutes), String(next.breakMinutes)]);
+        ['break_minutes', unreadableBreak || String(old.breakMinutes), String(next.breakMinutes)]);
     }
     changes.push({ date: date, index: index, values: cells });
     // 初めての入力は「手動」の印だけで分かるので、値を変えた・消したときと、管理者の修正を履歴に残す

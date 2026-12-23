@@ -21,7 +21,7 @@ interface PayrollModalProps {
 /** 歩合の入力（項目名と金額。何件でも）。 */
 export function IncentiveModal({ item, yearMonth, saving, onClose, onDone }: PayrollModalProps) {
   const { slip, inputs } = item;
-  const [rows, setRows] = useState(() => [...inputs.incentives.map(x => ({ name: x.name, amount: String(x.amount) })), { name: '', amount: '' }]);
+  const [rows, setRows] = useState(() => [...inputs.incentives.map(x => ({ name: x.name, amount: x.amount === null ? '' : String(x.amount) })), { name: '', amount: '' }]);
   const { isSaving, error, setError, save } = saving;
 
   const update = (index: number, change: Partial<(typeof rows)[number]>) =>
