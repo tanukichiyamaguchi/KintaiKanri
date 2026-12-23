@@ -4,7 +4,7 @@ import { Modal } from './Modal';
 import { Spinner } from './Loading';
 import { ShiftDiffKindBadge } from './StatusBadge';
 import type { ApplicationType, ShiftDiff, ShiftDiffKind } from '../../types';
-import { APPLICATION_TYPE_LABEL } from '../../utils/shiftDiff';
+import { APPLICATION_TYPE_LABEL, REASON_TYPE_LABEL } from '../../utils/shiftDiff';
 
 interface ApplicationModalProps {
   isOpen: boolean;
@@ -35,7 +35,8 @@ export function ApplicationModal({
     preselectedType || availableKinds[0] || null
   );
   const [reason, setReason] = useState('');
-  const [reasonType, setReasonType] = useState<'company' | 'personal'>('personal');
+  // 給与から引くかどうかが変わるので、最初から選んでおかない
+  const [reasonType, setReasonType] = useState<'company' | 'personal' | ''>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -45,7 +46,7 @@ export function ApplicationModal({
     if (isOpen) {
       setSelectedType(preselectedType || availableKinds[0] || null);
       setReason('');
-      setReasonType('personal');
+      setReasonType('');
       setError(null);
     }
   }, [isOpen, preselectedType, availableKinds]);
@@ -53,6 +54,10 @@ export function ApplicationModal({
   const handleSubmit = async () => {
     if (!selectedType) {
       setError('申請種別を選択してください');
+      return;
+    }
+    if (needsReasonType && !reasonType) {
+      setError('会社都合か個人都合かを選択してください');
       return;
     }
     if (!reason.trim()) {
@@ -63,7 +68,7 @@ export function ApplicationModal({
     setError(null);
     try {
       const baseDetails = diff?.details || {};
-      const details = needsReasonType
+      const details = needsReasonType && reasonType
         ? { ...baseDetails, reasonType }
         : baseDetails;
       await onSubmit({
@@ -80,7 +85,7 @@ export function ApplicationModal({
   };
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} title="勤怠申請" size="md">
+    <Modal isOpen={isOpen} onClose={onClose} busy={isSubmitting} title="勤怠申請" size="md">
       <div className="space-y-5 pb-1">
         {/* 対象日 */}
         <div className="flex items-center gap-3">
@@ -169,27 +174,22 @@ export function ApplicationModal({
               理由区分 <span className="text-danger">*</span>
             </p>
             <div className="segmented" role="group" aria-label="理由区分">
-              <button
-                type="button"
-                onClick={() => setReasonType('company')}
-                aria-pressed={reasonType === 'company'}
-                className="segmented-item min-h-11 text-[15px]"
-              >
-                会社都合
-              </button>
-              <button
-                type="button"
-                onClick={() => setReasonType('personal')}
-                aria-pressed={reasonType === 'personal'}
-                className="segmented-item min-h-11 text-[15px]"
-              >
-                個人都合
-              </button>
+              {(['company', 'personal'] as const).map(kind => (
+                <button
+                  key={kind}
+                  type="button"
+                  onClick={() => setReasonType(kind)}
+                  aria-pressed={reasonType === kind}
+                  className="segmented-item min-h-11 text-[15px]"
+                >
+                  {REASON_TYPE_LABEL[kind]}
+                </button>
+              ))}
             </div>
             <p className="mt-1.5 px-1 t-footnote text-label-2">
-              {reasonType === 'company'
-                ? '会社都合のため給与控除は行われません。'
-                : '個人都合のため通常通り給与控除されます。'}
+              {reasonType === 'company' && '会社の都合による遅刻・早退は、給与から引きません。'}
+              {reasonType === 'personal' && '個人の都合による遅刻・早退は、働かなかった時間分を給与から引きます。'}
+              {reasonType === '' && 'どちらかを選んでください。給与の計算が変わります。'}
             </p>
           </div>
         )}
@@ -232,7 +232,7 @@ export function ApplicationModal({
           <button
             type="button"
             onClick={handleSubmit}
-            disabled={isSubmitting || !selectedType || !reason.trim()}
+            disabled={isSubmitting || !selectedType || (needsReasonType && !reasonType) || !reason.trim()}
             className="btn btn-filled"
           >
             {isSubmitting ? <Spinner size={18} className="!text-current" /> : <Send aria-hidden="true" />}

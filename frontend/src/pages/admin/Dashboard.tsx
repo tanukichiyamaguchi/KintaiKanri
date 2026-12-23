@@ -5,13 +5,12 @@ import { useAuth } from '../../contexts/AuthContext';
 import { refreshDashboard, useDashboardSummary } from '../../api/dashboardStore';
 import type { TodayAttendance, WorkStatus } from '../../types';
 import { Header, Loading, Spinner } from '../../components/common';
-
-const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
+import { localDateKey } from '../../api';
+import { extractLocalTimeHHMM } from '../../utils/calculations';
+import { formatMonthDay } from '../../utils/yearMonth';
 
 function clockInTime(attendance?: TodayAttendance): string {
-  const rec = attendance?.records?.find(r => r.type === 'clock_in');
-  if (!rec) return '';
-  return new Date(rec.time).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', hour12: false });
+  return extractLocalTimeHHMM(attendance?.records?.find(r => r.type === 'clock_in')?.time);
 }
 
 function statusPill(status?: WorkStatus): { label: string; cls: string } {
@@ -65,29 +64,30 @@ export function AdminDashboard() {
   const notStartedCount = activeStaff.length - workingCount - finishedCount;
 
   const counts = data?.counts;
+  const recount = counts?.paidLeaveRecount ? `有給の数え直しが必要: ${counts.paidLeaveRecount}人` : '';
   const approvalRows = [
     { to: '/admin/approvals', label: '勤怠の申請', icon: CircleCheckBig, iconBg: 'bg-icon-green', count: counts?.pendingApplications },
     { to: '/admin/approvals', label: '月次の出勤簿', icon: FileCheck2, iconBg: 'bg-icon-blue', count: counts?.pendingSubmissions },
-    { to: '/admin/paid-leave', label: '有給休暇', icon: Palmtree, iconBg: 'bg-icon-teal', count: counts?.pendingPaidLeave },
+    { to: '/admin/paid-leave', label: '有給休暇', icon: Palmtree, iconBg: 'bg-icon-teal', count: counts?.pendingPaidLeave, note: recount },
     { to: '/admin/shift-requests', label: '希望シフト', icon: CalendarHeart, iconBg: 'bg-icon-pink', count: counts?.pendingShiftRequests },
   ];
-
-  const today = new Date();
-  const todayLabel = `${today.getMonth() + 1}月${today.getDate()}日（${WEEKDAYS[today.getDay()]}）`;
 
   return (
     <div className="page">
       <Header
         title="ホーム"
-        subtitle={todayLabel}
+        subtitle={formatMonthDay(localDateKey())}
         actions={refreshing && data ? <Spinner size={18} className="mr-2" /> : undefined}
       />
 
       <main className="page-content">
-        {error && !data && (
+        {error && (
           <div className="callout callout-danger mb-4" role="alert">
             <AlertCircle aria-hidden="true" />
-            <p>スタッフ情報の取得に失敗しました。通信状況をご確認のうえ、画面を更新してください。</p>
+            <p>
+              最新の情報を取得できませんでした。通信状況をご確認のうえ、画面を更新してください。
+              {data && '（前回の内容を表示しています）'}
+            </p>
           </div>
         )}
 
@@ -121,7 +121,10 @@ export function AdminDashboard() {
                   <span className={`row-icon ${row.iconBg}`}>
                     <Icon aria-hidden="true" />
                   </span>
-                  <span className="list-row-title t-body">{row.label}</span>
+                  <span className="list-row-title t-body">
+                    {row.label}
+                    {row.note && <span className="block t-footnote text-warning">{row.note}</span>}
+                  </span>
                   {n === null ? (
                     <span className="t-body text-label-3">–</span>
                   ) : n > 0 ? (

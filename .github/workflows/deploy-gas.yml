@@ -1,15 +1,15 @@
 name: Deploy GAS (Apps Script)
 
-# gas/ 以下が変わった push でだけ自動デプロイする。
+# gas/ 以下か、そのテスト（失敗すると反映が止まるので、直したときも反映する）が変わった push でだけ自動デプロイする。
 # 安全のため本番運用ブランチのみを対象にする（フィーチャーブランチで誤って本番GASを
 # 書き換えないように）。手動実行も可能。
 on:
   push:
     branches:
-      - main
       - claude/attendance-tracking-app-PquFH
     paths:
       - 'gas/**'
+      - 'tests/gas/**'
       - '.clasp.json'
       - '.claspignore'
       - '.github/workflows/deploy-gas.yml'
@@ -30,6 +30,8 @@ permissions:
 
 jobs:
   deploy:
+    # 手動で実行するときも、本番のブランチ（既定のブランチ）だけ
+    if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -39,6 +41,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
+
+      # 計算の誤りを本番に出さないため、1 つでも失敗したらここで止める
+      - name: Test
+        run: node --test tests/gas/*.test.mjs
 
       - name: Install clasp
         run: npm install -g @google/clasp@2.4.2
@@ -70,10 +76,15 @@ jobs:
           # @HEAD は常に最新コードを配信するので除外し、@<番号> の
           # versioned デプロイのみ既存IDのまま再デプロイする（URL は不変）。
           # フロントがどのデプロイURLを使っていても確実に更新されるよう全件対象にする。
-          IDS=$(clasp deployments | awk '/^- AKfycb/ && $3 ~ /^@[0-9]/ {print $2}')
+          # 1 つも更新できないと、画面が使うウェブアプリは古いコードのままなので、失敗にして知らせる。
+          if ! LIST=$(clasp deployments); then
+            echo "::error::デプロイの一覧を取得できませんでした（clasp push のみ実施済み）。ウェブアプリは古いコードのままです。もう一度実行してください。"
+            exit 1
+          fi
+          IDS=$(echo "$LIST" | awk '/^- AKfycb/ && $3 ~ /^@[0-9]/ {print $2}')
           if [ -z "$IDS" ]; then
-            echo "::warning::versioned なウェブアプリのデプロイが見つかりませんでした。clasp push のみ実施済み（@HEAD 配信は最新化）。"
-            exit 0
+            echo "::error::番号付きのウェブアプリのデプロイが見つかりませんでした（clasp push のみ実施済み）。Apps Script の「デプロイを管理」を確認してください。"
+            exit 1
           fi
           FAIL=0
           for DID in $IDS; do

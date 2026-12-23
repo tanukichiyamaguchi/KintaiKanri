@@ -683,6 +683,9 @@
     .logo-adaptive { filter: invert(1) brightness(1.05); }
   }
 
+  /* ---- 印刷（給与明細） ---- */
+  .print-area { display: none; }
+
   /* ---- 旧クラス（書き換え前の画面のための互換） ---- */
   .clock-display { font-family: var(--font-rounded); font-variant-numeric: tabular-nums; font-weight: 600; }
   .gold-text { color: var(--ios-tint); }
@@ -690,4 +693,40 @@
   .divider-elegant, .divider-gold { height: 0; border-top: 0.5px solid var(--ios-separator); }
   .gold-glow, .glow, .gold-shine, .shimmer, .pulse-gold, .float { box-shadow: none; animation: none; }
   .logo-text { color: var(--ios-label); }
+}
+
+/* ============================================================================
+   印刷
+   給与明細（.print-area）を出している間は、アプリの画面を印刷せず、明細だけを
+   1 人 1 枚で出す。端末がダーク表示でも、白い紙に黒い文字にする。
+   ============================================================================ */
+@page {
+  size: A4 portrait;
+  margin: 15mm;
+}
+@media print {
+  body:has(> .print-area) {
+    background-color: #ffffff;
+  }
+  body:has(> .print-area) > :not(.print-area) {
+    display: none;
+  }
+  .print-area {
+    display: block;
+    color-scheme: light;
+    color: #000000;
+    --ios-surface: #ffffff;
+    --ios-label: #000000;
+    --ios-label-2: #444444;
+    --ios-separator: #999999;
+    --ios-warning: #000000;
+    --ios-shadow-raised: none;
+  }
+  .print-area > .payslip {
+    padding: 0;
+    break-after: page;
+  }
+  .print-area > .payslip:last-child {
+    break-after: auto;
+  }
 }

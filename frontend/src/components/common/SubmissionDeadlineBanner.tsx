@@ -4,7 +4,7 @@ import type { ClockGate } from '../../types';
 
 /**
  * 月次出勤簿の提出リマインドバナー（いずれも打刻はブロックしない非ブロック通知）。
- * - alertActive: 橙のお知らせ（1〜7日・前月未提出 → 期限リマインド / 差戻し時は再提出のお願い）
+ * - alertActive: 橙のお知らせ（前月未提出 → 期限リマインド、期限を過ぎたら提出のお願い / 差戻し時は再提出のお願い）
  * - submitted:   青のお知らせ（承認待ち中）
  * いずれにも該当しない場合は何も描画しない。
  *
@@ -32,12 +32,17 @@ export function SubmissionDeadlineBanner({ gate }: { gate: ClockGate | null }) {
   const attendanceLink = `/attendance?ym=${gate.prevYearMonth}`;
 
   if (gate.alertActive) {
+    const isLate = gate.today > gate.deadlineDate;
+    const deadline = formatDeadline(gate.deadlineDate);
     const headline = isRejected
       ? `${formatYm(gate.prevYearMonth)}分の出勤簿が差し戻されました`
-      : `${formatYm(gate.prevYearMonth)}分 出勤簿の提出期限は ${formatDeadline(gate.deadlineDate)} です`;
-    const detail = isRejected
-      ? `差戻し内容をご確認のうえ、${formatDeadline(gate.deadlineDate)} までに再提出をお願いいたします。`
-      : `${formatDeadline(gate.deadlineDate)} が提出期限です。お早めにご提出いただけますと安心です。`;
+      : isLate
+        ? `${formatYm(gate.prevYearMonth)}分の出勤簿が、まだ提出されていません`
+        : `${formatYm(gate.prevYearMonth)}分 出勤簿の提出期限は ${deadline} です`;
+    const request = isRejected ? '差戻しの内容を確認して、再提出してください。' : '内容を確認して、提出してください。';
+    const detail = isLate
+      ? `提出期限（${deadline}）を過ぎています。${request}`
+      : `${request}（${deadline} まで）`;
     return (
       <Link to={attendanceLink} className="callout callout-warning mb-4 active:opacity-70">
         <CalendarClock aria-hidden="true" />

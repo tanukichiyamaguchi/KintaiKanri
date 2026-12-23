@@ -1,8 +1,7 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
-  CheckCircle,
   Send,
   Lock,
   Info,
@@ -10,7 +9,8 @@ import {
 import { useAuth } from '../../contexts/AuthContext';
 import { shiftRequestApi, paidLeaveApi } from '../../api';
 import type { ShiftRequest, ShiftRequestOffDay } from '../../types';
-import { Header, Loading, Spinner } from '../../components/common';
+import { FetchError, Header, Loading, Notice, Spinner } from '../../components/common';
+import { confirmDiscard, useLeaveGuard } from '../../hooks/useLeaveGuard';
 import {
   shiftRequestDeadline,
   isShiftRequestOpen,
@@ -18,6 +18,8 @@ import {
   daysInTargetMonth,
   pendingOffDateSet,
 } from '../../utils/shiftRequest';
+import { formatLocalDateTime } from '../../utils/calculations';
+import { dayOfWeek, formatDayLabel } from '../../utils/yearMonth';
 import { paidLeaveMonthState, type PaidLeaveMonthState } from '../../utils/paidLeave';
 
 const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
@@ -30,30 +32,37 @@ function formatTargetMonthLabel(ym: string): string {
 }
 
 function formatJpDate(date: string): string {
-  const d = new Date(date);
-  return `${d.getMonth() + 1}/${d.getDate()}（${WEEKDAYS[d.getDay()]}）`;
+  return `${Number(date.slice(5, 7))}/${formatDayLabel(date)}`;
+}
+
+function isSameDates(selected: Set<string>, dates: string[]): boolean {
+  return selected.size === dates.length && dates.every(d => selected.has(d));
 }
 
 export function ShiftRequestPage() {
   const navigate = useNavigate();
   const { staff, isAuthenticated } = useAuth();
+  const staffId = staff?.staffId;
 
-  const targets = useMemo(() => availableTargetYearMonths(new Date()), []);
+  const targets = useMemo(() => availableTargetYearMonths(), []);
   const [targetYearMonth, setTargetYearMonth] = useState<string>(targets[0] || '');
   const [existing, setExisting] = useState<ShiftRequest | null>(null);
   // スタッフが現在チェックを入れている希望休の日付セット (pending のみ編集可)
   const [selectedDates, setSelectedDates] = useState<Set<string>>(new Set());
-  // 有給: この月の状況（残日数・承認済み・却下など）と、承認待ちにする日の選択
+  // 有給: この月の状況（承認待ち・承認済み・却下の日）と、承認待ちにする日の選択
   // 取得に失敗した場合は null のままにし、有給は送らない（承認待ちの有給を誤って取り下げないため）
   const [paidState, setPaidState] = useState<PaidLeaveMonthState | null>(null);
   const [selectedPaid, setSelectedPaid] = useState<Set<string>>(new Set());
   const [mode, setMode] = useState<Mode>('off');
   const [remarks, setRemarks] = useState('');
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  // 月を続けて切り替えたときに、前の月の内容で上書きしないよう、最後の読み込みだけを使う
+  const loadCount = useRef(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const isOpen = !!targetYearMonth && isShiftRequestOpen(targetYearMonth, new Date());
+  const isOpen = !!targetYearMonth && isShiftRequestOpen(targetYearMonth);
   const deadline = targetYearMonth ? shiftRequestDeadline(targetYearMonth) : '';
 
   useEffect(() => {
@@ -86,44 +95,54 @@ export function ShiftRequestPage() {
   const paidApproved = useMemo(() => new Set(paidState?.approvedDates || []), [paidState]);
 
   const loadForMonth = useCallback(async () => {
-    if (!staff || !targetYearMonth) return;
+    if (!staffId || !targetYearMonth) return;
+    const turn = ++loadCount.current;
     setIsLoading(true);
-    try {
-      const [res, paidRes] = await Promise.all([
-        shiftRequestApi.list({ staffId: staff.staffId, targetYearMonth }),
-        paidLeaveApi.getBalance(staff.staffId),
-      ]);
-      const found = res.success && res.data && res.data.length > 0 ? res.data[0] : null;
-      const offSet = pendingOffDateSet(found?.offDays);
-      if (paidRes.success && paidRes.data) {
-        const state = paidLeaveMonthState(paidRes.data.balance, paidRes.data.history || [], targetYearMonth);
-        setPaidState(state);
-        setSelectedPaid(new Set(state.pendingDates));
-        // 同じ日が希望休と有給の両方になっている場合は有給を優先（サーバーと同じ扱い）
-        state.pendingDates.forEach(d => offSet.delete(d));
-      } else {
-        setPaidState(null);
-        setSelectedPaid(new Set());
-        setMode('off');
-      }
-      setExisting(found);
-      setSelectedDates(offSet);
-      setRemarks(found?.remarks || '');
-    } catch {
-      setMessage({ type: 'error', text: '希望シフトの読込に失敗しました' });
-    } finally {
-      setIsLoading(false);
+    const [res, paidRes] = await Promise.all([
+      shiftRequestApi.list({ staffId, targetYearMonth }),
+      paidLeaveApi.getBalance(staffId),
+    ]);
+    if (turn !== loadCount.current) return;
+    setIsLoading(false);
+    // 読み込めていないまま送ると、前に出した希望休が消えてしまうため、送れないようにする
+    setLoadError(res.success ? '' : res.error || '前に出した希望休を読み込めませんでした');
+    if (!res.success) return;
+    const found = res.data?.[0] ?? null;
+    const offSet = pendingOffDateSet(found?.offDays);
+    if (paidRes.success && paidRes.data) {
+      const state = paidLeaveMonthState(paidRes.data.history || [], targetYearMonth);
+      setPaidState(state);
+      setSelectedPaid(new Set(state.pendingDates));
+      // 同じ日が希望休と有給の両方になっている場合は有給を優先（サーバーと同じ扱い）
+      state.pendingDates.forEach(d => offSet.delete(d));
+    } else {
+      setPaidState(null);
+      setSelectedPaid(new Set());
+      setMode('off');
     }
-  }, [staff, targetYearMonth]);
+    // 却下・取消の日しかない月は、備考を直しても消しても記録が変わらないので、欄に入れない
+    const note = found?.offDays.some(d => d.status === 'pending' || d.status === 'approved') ? found.remarks || '' : '';
+    setExisting(found && { ...found, remarks: note });
+    setSelectedDates(offSet);
+    setRemarks(note);
+  }, [staffId, targetYearMonth]);
 
   useEffect(() => { loadForMonth(); }, [loadForMonth]);
 
-  const paidLimit = paidState?.limitForMonth ?? 0;
-  const paidRemainingToPick = Math.max(0, paidLimit - selectedPaid.size);
+  // 読み込んだときに承認待ちだった日（送信するときにサーバーが、画面を開いた後に変わっていないかを確かめる）
+  const pendingOff = [...pendingOffDateSet(existing?.offDays)].sort();
+  const pendingPaid = paidState?.pendingDates ?? [];
+  const hasUnsavedChanges = !isLoading && !loadError && !(
+    isSameDates(selectedDates, pendingOff.filter(d => !pendingPaid.includes(d)))
+    && isSameDates(selectedPaid, pendingPaid)
+    && remarks === (existing?.remarks || '')
+  );
+  useLeaveGuard(hasUnsavedChanges);
 
   const toggleDate = (date: string) => {
     if (lockedDayMap.has(date) || paidApproved.has(date)) return; // 承認済み（希望休・有給）は変更不可
     if (!isOpen || isSubmitting) return;
+    setMessage(null);
 
     if (mode === 'off') {
       if (selectedPaid.has(date)) {
@@ -145,14 +164,6 @@ export function ShiftRequestPage() {
     if (!paidState) return;
     if (selectedPaid.has(date)) {
       setSelectedPaid(prev => { const next = new Set(prev); next.delete(date); return next; });
-      return;
-    }
-    if (selectedPaid.size >= paidLimit) {
-      setMessage({
-        type: 'error',
-        // スタッフには有給の日数を見せない（管理者の指示）
-        text: 'これ以上は有給を選べません。有給の日数については管理者に相談してください。',
-      });
       return;
     }
     setSelectedDates(prev => {
@@ -183,6 +194,7 @@ export function ShiftRequestPage() {
         offDays,
         // 有給の状況を取得できたときだけ送る（取得できていないのに空で送ると承認待ちを取り下げてしまうため）
         ...(paidState ? { paidLeaveDates: Array.from(selectedPaid).sort() } : {}),
+        seenPending: { offDays: pendingOff, ...(paidState ? { paidLeave: pendingPaid } : {}) },
         remarks,
       });
       if (res.success) {
@@ -239,7 +251,11 @@ export function ShiftRequestPage() {
               <select
                 id="shift-request-target-month"
                 value={targetYearMonth}
-                onChange={e => setTargetYearMonth(e.target.value)}
+                onChange={e => {
+                  if (hasUnsavedChanges && !confirmDiscard()) return;
+                  setMessage(null);
+                  setTargetYearMonth(e.target.value);
+                }}
                 className="input !w-auto !min-h-11 !bg-transparent !py-0 !pl-2 text-label-2 tabular"
                 disabled={isSubmitting}
               >
@@ -276,22 +292,11 @@ export function ShiftRequestPage() {
             </dl>
             {existing && (
               <p className="t-footnote tabular text-label-2 mt-3">
-                前回提出: {new Date(existing.submittedAt).toLocaleString('ja-JP')}
+                前回提出: {formatLocalDateTime(existing.submittedAt)}
               </p>
             )}
           </div>
         </section>
-
-        {/* メッセージ */}
-        {message && (
-          <div
-            className={`callout mt-4 ${message.type === 'success' ? 'callout-success' : 'callout-danger'}`}
-            role={message.type === 'error' ? 'alert' : 'status'}
-          >
-            {message.type === 'success' ? <CheckCircle aria-hidden="true" /> : <AlertCircle aria-hidden="true" />}
-            <p className="font-medium break-words">{message.text}</p>
-          </div>
-        )}
 
         {/* 入力ガイド */}
         <div className="callout callout-tint mt-4">
@@ -327,6 +332,8 @@ export function ShiftRequestPage() {
         {/* カレンダー型 多選択 */}
         {isLoading ? (
           <div className="card mt-4 py-8"><Loading message="読み込み中..." /></div>
+        ) : loadError ? (
+          <FetchError error={loadError} onRetry={loadForMonth} className="mt-4" />
         ) : (
           <div className="card mt-4 !px-2 !py-3 sm:!p-4">
             {/* 種類の切り替え */}
@@ -356,9 +363,7 @@ export function ShiftRequestPage() {
                 {mode === 'off'
                   ? '休みを希望する日をタップしてください。'
                   : paidState
-                    ? (paidRemainingToPick > 0
-                        ? '有給で休みたい日をタップしてください。'
-                        : <span className="text-danger">これ以上は有給を選べません。有給の日数については管理者に相談してください。</span>)
+                    ? '有給で休みたい日をタップしてください。'
                     : '有給の情報を読み込めませんでした。画面を更新してください。'}
               </p>
             </div>
@@ -379,16 +384,10 @@ export function ShiftRequestPage() {
 
             {/* 月初の前パディング */}
             <div className="grid grid-cols-7 gap-1 sm:gap-2">
-              {(() => {
-                const firstDow = days.length > 0 ? new Date(days[0]).getDay() : 0;
-                return Array.from({ length: firstDow }).map((_, i) => (
-                  <div key={`pad-${i}`} />
-                ));
-              })()}
+              {days.length > 0 && Array.from({ length: dayOfWeek(days[0]) }, (_, i) => <div key={`pad-${i}`} />)}
               {days.map(date => {
-                const d = new Date(date);
-                const day = d.getDate();
-                const dow = d.getDay();
+                const day = Number(date.slice(8));
+                const dow = dayOfWeek(date);
                 const isApprovedOff = lockedDayMap.get(date)?.status === 'approved';
                 const isApprovedPaid = !isApprovedOff && paidApproved.has(date);
                 const isOff = selectedDates.has(date);
@@ -460,21 +459,22 @@ export function ShiftRequestPage() {
             <textarea
               id="shift-request-remarks"
               value={remarks}
-              onChange={e => setRemarks(e.target.value)}
+              onChange={e => { setMessage(null); setRemarks(e.target.value); }}
               rows={3}
               className="block w-full min-h-24 resize-y bg-transparent px-4 py-3 t-body outline-none placeholder:text-label-3 disabled:text-label-3"
               placeholder="連絡事項があれば入力してください"
-              disabled={!isOpen || isSubmitting}
+              disabled={!isOpen || isSubmitting || isLoading || !!loadError}
             />
           </div>
         </section>
 
-        {/* 送信ボタン */}
+        {/* 送信ボタンと、その結果（下に固定して、画面のどこを見ていても結果が見えるようにする） */}
         <div className="sticky bottom-[calc(var(--tabbar-height)+var(--safe-bottom))] lg:bottom-0 z-20 -mx-4 mt-6 px-4 py-3 material-bar hairline-top">
+          {message && <Notice type={message.type} className="mb-3">{message.text}</Notice>}
           <button
             type="button"
             onClick={handleSubmit}
-            disabled={!isOpen || isSubmitting || isLoading}
+            disabled={!isOpen || isSubmitting || isLoading || !!loadError}
             className="btn btn-filled btn-lg btn-block"
           >
             {isSubmitting ? <Spinner size={18} className="!text-current" /> : <Send aria-hidden="true" />}

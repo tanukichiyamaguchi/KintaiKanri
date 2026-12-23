@@ -23,7 +23,7 @@
 ### UXパターン
 - ローディング状態の表示（Loading.tsxコンポーネント）
 - モーダルダイアログ（Modal.tsxコンポーネント）
-- PINコード入力（PinInput.tsxコンポーネント）
+- 入力欄・月の選択・お知らせ・保存ボタン（Field / MonthStepper / Notice / ModalButtons など）
 - エラーメッセージの適切な表示
 - 日本語UI（すべてのテキストは日本語で記述）
 
@@ -32,7 +32,8 @@
 ### ファイル構成
 ```
 frontend/src/
-  components/common/  - 共通コンポーネント（Header, Modal, Loading, PinInput, Clock）
+  components/common/  - 共通コンポーネント（Header, Modal, Loading, Field, Notice, Payslip など）
+  hooks/              - 取得（useFetch）・保存（useSave）
   pages/staff/        - スタッフ向けページ
   pages/admin/        - 管理者向けページ
   contexts/           - React Context（認証）
@@ -47,11 +48,10 @@ frontend/src/
 - ネストルートで構成
 
 ### 日付処理
-- date-fns を使用する（moment.jsは使わない）
-- ローカルタイムゾーンベースで処理する
+- `utils/calculations.ts`・`utils/yearMonth.ts` の関数を使う（端末の時間帯に関係なく日本時間で扱う）
 
-### PDF生成
-- jsPDF をクライアントサイドで使用
+### 印刷
+- 給与明細はブラウザの印刷機能を使う（`Payslip.tsx` と `index.css` の `@media print`）
 
 ## 作業手順
 
@@ -63,7 +63,7 @@ frontend/src/
 
 ## コーディング規約
 
-- コンポーネントは `export default function ComponentName()` 形式
+- コンポーネントは `export function ComponentName()` 形式
 - イベントハンドラは `handleXxx` の命名規則
 - 状態変数は具体的な名前をつける（`data` ではなく `staffList` など）
 - Tailwind のクラスは長くなりすぎたら改行して可読性を保つ

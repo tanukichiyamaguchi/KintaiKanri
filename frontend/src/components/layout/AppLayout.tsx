@@ -3,6 +3,7 @@ import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { LogOut } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { refreshDashboard, useDashboardSummary, pendingCounts } from '../../api/dashboardStore';
+import { canLeave } from '../../hooks/useLeaveGuard';
 import {
   STAFF_TABS,
   STAFF_SIDEBAR,
@@ -164,7 +165,7 @@ function Sidebar({ sections, pathname, badgeOf }: { sections: NavSection[]; path
         </div>
         <button
           type="button"
-          onClick={logout}
+          onClick={() => { if (canLeave()) logout(); }}
           className="w-full flex items-center gap-3 rounded-[10px] px-3 py-2 text-danger hover:bg-fill transition-colors"
         >
           <LogOut className="w-5 h-5" aria-hidden="true" />

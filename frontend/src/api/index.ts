@@ -7,19 +7,22 @@ import type {
   TodayAttendance,
   AttendanceRecord,
   ClockType,
-  ClockEditHistory,
   PaidLeaveRequest,
+  PaidLeaveStatus,
   PaidLeaveBalance,
   PaidLeaveOverviewItem,
   PaidLeaveLedgerEntry,
   PaidLeaveRegisterResult,
   PaidLeaveNotice,
-  SalaryRecord,
-  InsuranceRates,
-  Incentive,
-  TaxManual,
+  PayrollIncentive,
+  PayrollItem,
+  PayrollMonth,
+  PayrollRates,
+  PayrollSettings,
+  PayrollSlip,
   BulkAttendanceRow,
   Shift,
+  ShiftRequestSeenPending,
   Application,
   ApplicationType,
   ApplicationStatus,
@@ -29,6 +32,9 @@ import type {
   DashboardSummary,
 } from '../types';
 import { invalidateForMutation } from './cache';
+import { endSession, getSession, renewToken } from './session';
+import { demoPayroll } from './demoPayroll';
+import { computeWorkMinutes } from '../utils/breakCalculator';
 import {
   addDaysYmd,
   addMonthsLegal,
@@ -72,14 +78,20 @@ const mockStaff: StaffInfo[] = [
   { staffId: 'S003', email: 'yamada@example.com', name: '山田 次郎', status: 'active' },
 ];
 
-const mockStaffDetails: Staff[] = [
+type DemoStaff = Staff & { paidLeaveBalance: number };
+
+const mockStaffDetails: DemoStaff[] = [
   {
     staffId: 'S001',
     email: 'sato@example.com',
     name: '佐藤 花子',
     monthlySalary: 250000,
     transportation: 15000,
+    standardMonthly: 260000,
+    employmentEnrollment: '',
+    payHistory: [],
     hireDate: '2022-04-01',
+    retireDate: '',
     paidLeaveBalance: 12,
     status: 'active',
     birthDate: '1990-05-15',
@@ -90,7 +102,11 @@ const mockStaffDetails: Staff[] = [
     name: '田中 太郎',
     monthlySalary: 230000,
     transportation: 12000,
+    standardMonthly: 240000,
+    employmentEnrollment: '',
+    payHistory: [],
     hireDate: '2023-01-15',
+    retireDate: '',
     paidLeaveBalance: 10,
     status: 'active',
     birthDate: '1988-03-22',
@@ -101,7 +117,11 @@ const mockStaffDetails: Staff[] = [
     name: '山田 次郎',
     monthlySalary: 220000,
     transportation: 10000,
+    standardMonthly: 240000,
+    employmentEnrollment: '',
+    payHistory: [],
     hireDate: '2023-06-01',
+    retireDate: '',
     paidLeaveBalance: 8,
     status: 'active',
     birthDate: '1995-11-08',
@@ -119,25 +139,12 @@ const mockAdmins: AdminInfo[] = [mockAdmin];
 // In-memory storage for demo mode
 const mockTodayRecords: Record<string, TodayAttendance> = {};
 const mockPaidLeaveRequests: PaidLeaveRequest[] = [];
-const mockTaxManual: Record<string, TaxManual[]> = {};
-const mockIncentives: Record<string, Incentive[]> = {};
 const mockApplications: Application[] = [];
 const mockSubmissions: MonthlySubmission[] = [];
 const mockShifts: Record<string, Shift[]> = {};
-const mockEditHistory: ClockEditHistory[] = [];
 const mockShiftRequests: import('../types').ShiftRequest[] = [];
 // Key: "staffId-YYYY-MM", stores bulk-entered attendance
 const mockBulkAttendance: Record<string, AttendanceRecord[]> = {};
-
-let mockInsuranceRates: InsuranceRates = {
-  effectiveDate: '2024-04',
-  healthInsuranceRate: 4.905,
-  nursingInsuranceRate: 0.80,
-  pensionRate: 9.15,
-  employmentInsuranceRate: 0.60,
-  updatedAt: '2024-04-01',
-};
-const mockInsuranceHistory: InsuranceRates[] = [mockInsuranceRates];
 
 // --- デモのシフト（今月だけ）: 日曜は休み、田中さんは今日より後の最初の平日が「有給」 ---
 // 出勤簿の打刻（デモ）と食い違いが出ないよう、勤務日の時間は入れない（シフト未登録のまま）。
@@ -261,77 +268,30 @@ function generateMockAttendance(staffId: string, year: number, month: number): A
       clockOut,
       breakMinutes,
       workMinutes,
-      lateMinutes: 0,
-      earlyLeaveMinutes: 0,
-      isHoliday: false,
     });
   }
 
   return records;
 }
 
-// --- Calculate mock salary for a staff member ---
-function calculateMockSalary(staff: Staff, year: number, month: number): SalaryRecord {
-  const attendance = generateMockAttendance(staff.staffId, year, month);
-  const totalWorkMinutes = attendance.reduce((sum, r) => sum + r.workMinutes, 0);
-  const totalWorkHours = totalWorkMinutes / 60;
+// 出勤簿で保存した内容があれば、それを使う
+function demoAttendance(staffId: string, year: number, month: number): AttendanceRecord[] {
+  return mockBulkAttendance[`${staffId}-${year}-${month}`] ?? generateMockAttendance(staffId, year, month);
+}
 
-  // Simple overtime: hours over 190.67 monthly (44h/week * 52 / 12)
-  const monthlyStandardHours = (44 * 52) / 12;
-  const overtimeHours = Math.max(0, totalWorkHours - monthlyStandardHours);
-  const hourlyRate = staff.monthlySalary / monthlyStandardHours;
-  const overtimePay = Math.floor(overtimeHours * hourlyRate * 1.25);
-
-  // Insurance
-  const healthInsurance = Math.floor(staff.monthlySalary * mockInsuranceRates.healthInsuranceRate / 100);
-  const pension = Math.floor(staff.monthlySalary * mockInsuranceRates.pensionRate / 100);
-  const employmentInsurance = Math.floor(staff.monthlySalary * mockInsuranceRates.employmentInsuranceRate / 100);
-
-  // Tax from manual input
-  const key = `${year}-${month}`;
-  const taxEntry = mockTaxManual[key]?.find(t => t.staffId === staff.staffId);
-  const incomeTax = taxEntry?.incomeTax || 0;
-  const residentTax = taxEntry?.residentTax || 0;
-
-  // Incentives
-  const incentiveEntries = mockIncentives[key]?.filter(i => i.staffId === staff.staffId) || [];
-  const incentive = incentiveEntries.reduce((sum, i) => sum + i.amount, 0);
-
-  const grossPay = staff.monthlySalary + overtimePay + staff.transportation + incentive;
-  const totalDeduction = healthInsurance + pension + employmentInsurance + incomeTax + residentTax;
-  const netPay = grossPay - totalDeduction;
-
-  return {
-    staffId: staff.staffId,
-    name: staff.name,
-    baseSalary: staff.monthlySalary,
-    totalWorkHours: Math.round(totalWorkHours * 10) / 10,
-    overtimeHours: Math.round(overtimeHours * 10) / 10,
-    nightHours: 0,
-    holidayHours: 0,
-    overtimePay,
-    nightPay: 0,
-    holidayPay: 0,
-    transportation: staff.transportation,
-    incentive,
-    grossPay,
-    lateDeduction: 0,
-    earlyLeaveDeduction: 0,
-    healthInsurance,
-    nursingInsurance: 0,
-    pension,
-    employmentInsurance,
-    incomeTax,
-    residentTax,
-    totalDeduction,
-    netPay,
-  };
+// 今日の打刻。サーバーと同じく、日付が変わったら前の日の打刻は使わない
+function demoToday(staffId: string): TodayAttendance {
+  const today = fmtDate(new Date());
+  if (!mockTodayRecords[staffId]?.records.every(r => fmtDate(new Date(r.time)) === today)) {
+    mockTodayRecords[staffId] = { status: 'not_started', records: [] };
+  }
+  return mockTodayRecords[staffId];
 }
 
 // GAS API
-//   - Read系 (body なし): GET でクエリ送信
-//   - Write系 (body あり): POST + text/plain で body 送信
-//     （URL 長制限を回避。Content-Type を text/plain にすることで CORS プリフライトを発生させない）
+//   - 書き込みと、管理者の操作・給与: POST。ログインの印（token）は本文に入れる（URL に載せると履歴やログに残るため）
+//   - それ以外の読み取り: GET
+//   - Content-Type を text/plain にして、CORS のプリフライトを発生させない
 async function apiRequest<T>(
   action: string,
   body?: Record<string, unknown>,
@@ -365,43 +325,31 @@ async function apiRequestRaw<T>(
   try {
     const url = new URL(API_BASE_URL);
     url.searchParams.set('action', action);
+    Object.entries(queryParams ?? {}).forEach(([key, value]) => {
+      url.searchParams.set(key, value);
+    });
 
-    if (queryParams) {
-      Object.entries(queryParams).forEach(([key, value]) => {
-        url.searchParams.set(key, value);
-      });
-    }
-
-    let response: Response;
-    if (body) {
-      // POST body: no URL length limit, no CORS preflight with text/plain
-      response = await fetch(url.toString(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(body),
-        redirect: 'follow',
-      });
-    } else {
-      // GET for read-only operations
-      response = await fetch(url.toString(), {
-        method: 'GET',
-        headers: { 'Accept': 'application/json' },
-        redirect: 'follow',
-      });
-    }
+    const session = getSession();
+    const payload = session && (session.isAdmin || body) ? { ...body, token: session.token } : body;
+    // 返事が来ないまま画面が止まらないよう、打ち切る（管理者の操作は長くかかることがあるので、サーバーの上限の 6 分を過ぎるまで待つ）
+    const signal = AbortSignal.timeout?.(session?.isAdmin ? 400_000 : 90_000);
+    const response = await fetch(url.toString(), payload
+      ? {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(payload),
+          redirect: 'follow',
+          signal,
+        }
+      : { method: 'GET', headers: { 'Accept': 'application/json' }, redirect: 'follow', signal });
 
     const data = await response.json();
-
-    if (data.success) {
-      return { success: true, data: data.data || data };
-    } else {
-      return { success: false, error: data.error || 'エラーが発生しました' };
-    }
-  } catch (error) {
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : 'ネットワークエラー',
-    };
+    if (data.success) return { success: true, data: data.data || data };
+    // サーバー側でログインの期限が切れていたら、ログイン画面に戻す（その間に入り直していれば何もしない）
+    if (data.loginRequired && session && session === getSession()) endSession(true);
+    return { success: false, error: data.error || 'エラーが発生しました', leaveCheck: data.leaveCheck };
+  } catch {
+    return { success: false, error: 'サーバーと通信できませんでした。通信状況を確認して、もう一度お試しください' };
   }
 }
 
@@ -473,8 +421,8 @@ async function handleDemoRequest<T>(
     mockStaff.push(newStaffInfo);
     mockStaffDetails.push({
       staffId, email, name,
-      monthlySalary: 0, transportation: 0,
-      hireDate: fmtDate(today),
+      monthlySalary: 0, transportation: 0, standardMonthly: '', employmentEnrollment: '', payHistory: [],
+      hireDate: fmtDate(today), retireDate: '',
       paidLeaveBalance: 0, status: 'active', birthDate: '',
     });
 
@@ -502,13 +450,17 @@ async function handleDemoRequest<T>(
 
   if (action === 'staff' && body) {
     const newStaffId = 'S' + String(Date.now()).slice(-6);
-    const newStaff: Staff = {
+    const newStaff: DemoStaff = {
       staffId: newStaffId,
       email: (body.email as string) || '',
       name: body.name as string,
       monthlySalary: Number(body.monthlySalary) || 0,
       transportation: Number(body.transportation) || 0,
+      standardMonthly: (body.standardMonthly as Staff['standardMonthly']) || '',
+      employmentEnrollment: (body.employmentEnrollment as Staff['employmentEnrollment']) || '',
+      payHistory: [],
       hireDate: (body.hireDate as string) || '',
+      retireDate: '',
       birthDate: (body.birthDate as string) || '',
       paidLeaveBalance: Number(body.paidLeaveBalance) || 0,
       status: 'active',
@@ -523,8 +475,10 @@ async function handleDemoRequest<T>(
     const idx = mockStaffDetails.findIndex(s => s.staffId === staffId);
     if (idx !== -1) {
       // サーバーと同じ: 画面を開いた後に有給残日数が変わっていたら上書きしない
-      const { paidLeaveBalanceBefore, ...fields } = (body || {}) as Record<string, unknown>;
-      const current = mockStaffDetails[idx].paidLeaveBalance;
+      const { paidLeaveBalanceBefore, payFromMonth, ...fields } = (body || {}) as Record<string, unknown>;
+      delete fields.before;
+      const before = mockStaffDetails[idx];
+      const current = before.paidLeaveBalance;
       if (fields.paidLeaveBalance !== undefined && paidLeaveBalanceBefore !== undefined && Number(paidLeaveBalanceBefore) !== current) {
         return {
           success: false,
@@ -532,7 +486,17 @@ async function handleDemoRequest<T>(
         };
       }
       if (fields.paidLeaveBalance !== undefined) fields.paidLeaveBalance = Number(fields.paidLeaveBalance);
-      mockStaffDetails[idx] = { ...mockStaffDetails[idx], ...fields, staffId } as Staff;
+      mockStaffDetails[idx] = { ...before, ...fields, staffId } as DemoStaff;
+      if (payFromMonth) {
+        const [y, m] = String(payFromMonth).split('-').map(Number);
+        mockStaffDetails[idx].payHistory = [...before.payHistory, {
+          untilMonth: fmtDate(new Date(y, m - 2, 1)).slice(0, 7),
+          monthlySalary: before.monthlySalary,
+          transportation: before.transportation,
+          standardMonthly: before.standardMonthly,
+          employmentEnrollment: before.employmentEnrollment,
+        }];
+      }
       const listIdx = mockStaff.findIndex(s => s.staffId === staffId);
       if (listIdx !== -1) {
         if (body?.name) mockStaff[listIdx].name = body.name as string;
@@ -544,30 +508,14 @@ async function handleDemoRequest<T>(
     return { success: false, error: 'スタッフが見つかりません' };
   }
 
-  if (action === 'staff/delete') {
-    const staffId = body?.staffId as string;
-    const idx = mockStaffDetails.findIndex(s => s.staffId === staffId);
-    if (idx !== -1) {
-      mockStaffDetails.splice(idx, 1);
-      const listIdx = mockStaff.findIndex(s => s.staffId === staffId);
-      if (listIdx !== -1) mockStaff.splice(listIdx, 1);
-      return { success: true, data: undefined as unknown as T };
-    }
-    return { success: false, error: 'スタッフが見つかりません' };
-  }
-
   // --- Clock (no GPS, no break buttons) ---
   if (action === 'clock') {
     const staffId = body?.staffId as string;
     const type = body?.type as ClockType;
     const now = new Date();
-    const timestamp = `${fmtDate(now)}T${fmtTime(now.getHours(), now.getMinutes())}:${String(now.getSeconds()).padStart(2, '0')}`;
+    const timestamp = now.toISOString();
 
-    if (!mockTodayRecords[staffId]) {
-      mockTodayRecords[staffId] = { status: 'not_started', records: [] };
-    }
-
-    const record = mockTodayRecords[staffId];
+    const record = demoToday(staffId);
     record.records.push({ type, time: timestamp });
 
     switch (type) {
@@ -581,35 +529,23 @@ async function handleDemoRequest<T>(
   // --- Attendance ---
   if (action === 'attendance/today') {
     const staffId = queryParams?.staffId || '';
-    const attendance = mockTodayRecords[staffId] || { status: 'not_started' as const, records: [] };
-    return { success: true, data: attendance as unknown as T };
+    return { success: true, data: demoToday(staffId) as unknown as T };
   }
 
   if (action === 'attendance' && !body) {
     const staffId = queryParams?.staffId || '';
     const year = Number(queryParams?.year);
     const month = Number(queryParams?.month);
-    const records = generateMockAttendance(staffId, year, month);
-    return { success: true, data: records as unknown as T };
-  }
-
-  if (action === 'attendance/update') {
-    return { success: true, data: undefined as unknown as T };
+    return { success: true, data: demoAttendance(staffId, year, month) as unknown as T };
   }
 
   // --- Paid Leave ---
   if (action === 'paid-leave/balance') {
     demoSyncShiftPaidLeave();
     const staffId = queryParams?.staffId || '';
-    const staff = mockStaffDetails.find(s => s.staffId === staffId);
     const history = mockPaidLeaveRequests.filter(r => r.staffId === staffId);
-    const balance = staff?.paidLeaveBalance || 0;
     const pending = history.filter(r => r.status === 'pending').length;
-    const nextGrant = staff ? nextPaidLeaveGrant(staff.hireDate, fmtDate(new Date())) : null;
-    return {
-      success: true,
-      data: { balance, pending, available: balance - pending, nextGrant, notice: demoPaidLeaveNotice(staffId), history } as unknown as T,
-    };
+    return { success: true, data: { pending, notice: demoPaidLeaveNotice(staffId), history } as unknown as T };
   }
 
   if (action === 'paid-leave/request') {
@@ -624,7 +560,7 @@ async function handleDemoRequest<T>(
     const pending = mine.filter(r => r.status === 'pending').length;
     const balance = staff?.paidLeaveBalance || 0;
     if (balance - pending < 1) {
-      return { success: false, error: `有給の残り日数が足りません（残り ${balance} 日${pending ? `・承認待ち ${pending} 日` : ''}）` };
+      return { success: false, error: '有給の日数が足りないため申請できません。管理者に相談してください。' };
     }
     const requestId = 'PL' + Date.now() + Math.random().toString(36).slice(2, 6);
     mockPaidLeaveRequests.push({
@@ -653,15 +589,12 @@ async function handleDemoRequest<T>(
     if (reason !== undefined) req.remarks = reason;
     if (prev === status) return { success: true, data: undefined as unknown as T };
     req.status = status;
+    const change = status === 'approved' ? -1 : prev === 'approved' ? 1 : 0;
+    req.approvedDate = status === 'approved' ? new Date().toISOString() : undefined;
     const staff = mockStaffDetails.find(s => s.staffId === req.staffId);
-    if (status === 'approved') {
-      req.approvedDate = new Date().toISOString();
-      if (staff) staff.paidLeaveBalance -= 1;
-    } else if (prev === 'approved') {
-      req.approvedDate = undefined;
-      if (staff) staff.paidLeaveBalance += 1;
-    }
-    return { success: true, data: undefined as unknown as T };
+    if (!staff || !change) return { success: true, data: undefined as unknown as T };
+    staff.paidLeaveBalance += change;
+    return { success: true, data: { balance: staff.paidLeaveBalance } as unknown as T };
   }
 
   if (action === 'paid-leave/overview') {
@@ -775,83 +708,9 @@ async function handleDemoRequest<T>(
     return { success: true, data: result as unknown as T };
   }
 
-  // --- Salary ---
-  if (action === 'salary' && !body) {
-    const staffId = queryParams?.staffId || '';
-    const year = Number(queryParams?.year);
-    const month = Number(queryParams?.month);
-    const staff = mockStaffDetails.find(s => s.staffId === staffId);
-    if (!staff) return { success: false, error: 'スタッフが見つかりません' };
-    return { success: true, data: calculateMockSalary(staff, year, month) as unknown as T };
-  }
-
-  if (action === 'salary/calculate') {
-    const year = Number(body?.year);
-    const month = Number(body?.month);
-    const activeStaff = mockStaffDetails.filter(s => s.status === 'active');
-    const salaries = activeStaff.map(s => calculateMockSalary(s, year, month));
-    return { success: true, data: salaries as unknown as T };
-  }
-
-  // --- Insurance ---
-  if (action === 'insurance-rates' && !body) {
-    return {
-      success: true,
-      data: { rates: mockInsuranceRates, history: mockInsuranceHistory } as unknown as T,
-    };
-  }
-
-  if (action === 'insurance-rates' && body) {
-    mockInsuranceRates = {
-      ...body,
-      updatedAt: new Date().toISOString(),
-    } as InsuranceRates;
-    mockInsuranceHistory.unshift(mockInsuranceRates);
-    return { success: true, data: undefined as unknown as T };
-  }
-
-  // --- Tax ---
-  if (action === 'tax' && body && body.staffId) {
-    const key = `${body.year}-${body.month}`;
-    if (!mockTaxManual[key]) mockTaxManual[key] = [];
-    const existing = mockTaxManual[key].findIndex(t => t.staffId === body.staffId);
-    const entry: TaxManual = {
-      staffId: body.staffId as string,
-      name: mockStaffDetails.find(s => s.staffId === body.staffId)?.name || '',
-      incomeTax: Number(body.incomeTax) || 0,
-      residentTax: Number(body.residentTax) || 0,
-      updatedAt: new Date().toISOString(),
-    };
-    if (existing !== -1) {
-      mockTaxManual[key][existing] = entry;
-    } else {
-      mockTaxManual[key].push(entry);
-    }
-    return { success: true, data: undefined as unknown as T };
-  }
-
-  if (action === 'tax' && !body) {
-    const key = `${queryParams?.year}-${queryParams?.month}`;
-    return { success: true, data: (mockTaxManual[key] || []) as unknown as T };
-  }
-
-  // --- Incentive ---
-  if (action === 'incentive' && body && body.staffId) {
-    const key = `${body.year}-${body.month}`;
-    if (!mockIncentives[key]) mockIncentives[key] = [];
-    mockIncentives[key].push({
-      staffId: body.staffId as string,
-      name: mockStaffDetails.find(s => s.staffId === body.staffId)?.name || '',
-      itemName: body.itemName as string,
-      amount: Number(body.amount) || 0,
-      remarks: body.remarks as string,
-    });
-    return { success: true, data: undefined as unknown as T };
-  }
-
-  if (action === 'incentive' && !body) {
-    const key = `${queryParams?.year}-${queryParams?.month}`;
-    return { success: true, data: (mockIncentives[key] || []) as unknown as T };
+  // --- 給与 ---
+  if (action.startsWith('payroll/')) {
+    return demoPayroll(action, body ?? {}) as ApiResponse<T>;
   }
 
   // --- Bulk Attendance ---
@@ -863,39 +722,30 @@ async function handleDemoRequest<T>(
     const staff = mockStaffDetails.find(s => s.staffId === staffId);
     if (!staff || !rows) return { success: false, error: 'データが不正です' };
 
-    const key = `${staffId}-${year}-${month}`;
-    const records: AttendanceRecord[] = rows
-      .filter(r => r.clockIn && r.clockOut)
-      .map(row => ({
-        date: row.date,
-        staffId,
-        name: staff.name,
-        clockIn: row.clockIn ? `${row.date}T${row.clockIn}:00` : undefined,
-        clockOut: row.clockOut ? `${row.date}T${row.clockOut}:00` : undefined,
-        breakMinutes: row.breakMinutes,
-        breakMinutesIsManual: row.breakMinutesIsManual,
-        workMinutes: row.workMinutes,
-        lateMinutes: 0,
-        earlyLeaveMinutes: 0,
-        isHoliday: row.isHoliday,
-        remarks: row.remarks || undefined,
-      }));
-    mockBulkAttendance[key] = records;
-    return { success: true, data: { saved: records.length } as unknown as T };
+    // サーバーと同じ: 送られた日だけを入れ替える
+    const changed: AttendanceRecord[] = rows.map(row => ({
+      date: row.date,
+      staffId,
+      name: staff.name,
+      clockIn: row.clockIn ? `${row.date}T${row.clockIn}:00` : undefined,
+      clockOut: row.clockOut ? `${row.date}T${row.clockOut}:00` : undefined,
+      breakMinutes: row.breakMinutes,
+      breakMinutesIsManual: row.breakMinutesIsManual,
+      workMinutes: computeWorkMinutes(row.clockIn, row.clockOut, row.breakMinutes),
+      remarks: row.remarks || undefined,
+    }));
+    mockBulkAttendance[`${staffId}-${year}-${month}`] = [
+      ...demoAttendance(staffId, year, month).filter(r => !rows.some(row => row.date === r.date)),
+      ...changed,
+    ].sort((x, y) => (x.date < y.date ? -1 : 1));
+    return { success: true, data: { saved: changed.length } as unknown as T };
   }
 
   if (action === 'attendance/bulk-get') {
     const staffId = queryParams?.staffId || '';
     const year = Number(queryParams?.year);
     const month = Number(queryParams?.month);
-    const key = `${staffId}-${year}-${month}`;
-    const saved = mockBulkAttendance[key];
-    if (saved) {
-      return { success: true, data: saved as unknown as T };
-    }
-    // Fall back to generated mock data
-    const records = generateMockAttendance(staffId, year, month);
-    return { success: true, data: records as unknown as T };
+    return { success: true, data: demoAttendance(staffId, year, month) as unknown as T };
   }
 
   // --- Applications ---
@@ -935,7 +785,7 @@ async function handleDemoRequest<T>(
     if (app) {
       app.status = 'approved';
       app.reviewedAt = new Date().toISOString();
-      app.reviewedBy = String(body?.reviewedBy || '');
+      app.reviewedBy = mockAdmin.name;
     }
     return { success: true, data: undefined as unknown as T };
   }
@@ -946,7 +796,7 @@ async function handleDemoRequest<T>(
     if (app) {
       app.status = 'rejected';
       app.reviewedAt = new Date().toISOString();
-      app.reviewedBy = String(body?.reviewedBy || '');
+      app.reviewedBy = mockAdmin.name;
       app.rejectionReason = String(body?.rejectionReason || '');
     }
     return { success: true, data: undefined as unknown as T };
@@ -973,10 +823,12 @@ async function handleDemoRequest<T>(
     // 審査待ち(pending)のみブロック。却下(rejected)・取消(cancelled)は解決済みなので通す
     // （GAS handleSubmitMonthly と同じロジック。却下申請での提出デッドロックを防ぐ）
     const blocked = [...latestByKey.values()].filter(a => a.status === 'pending');
-    if (blocked.length > 0) {
+    const waitingLeave = mockPaidLeaveRequests.filter(r => r.staffId === staffId && r.status === 'pending' && r.leaveDate.startsWith(yearMonth));
+    const waiting = blocked.length + waitingLeave.length;
+    if (waiting > 0) {
       return {
         success: false,
-        error: '審査待ちの申請が' + blocked.length + '件あります。管理者の承認後に再度提出してください。'
+        error: '審査待ちの申請が' + waiting + '件あります。管理者の承認後に再度提出してください。'
       };
     }
     const staff = mockStaff.find(s => s.staffId === staffId);
@@ -1029,11 +881,8 @@ async function handleDemoRequest<T>(
       prevYearMonth: prevYm,
       prevStatus,
       hasPrevAttendance,
-      deadlineDay: 7,
-      blockDay: 4,
       deadlineDate: `${curYm}-07`,
-      alertActive: dayOfMonth >= 1 && dayOfMonth <= 7 && !prevSubmitted && hasPrevAttendance,
-      clockBlocked: dayOfMonth >= 4 && !prevSubmitted && hasPrevAttendance,
+      alertActive: !prevSubmitted && hasPrevAttendance,
       paidLeaveNotice: demoPaidLeaveNotice(staffId),
     };
     return { success: true, data: gate as unknown as T };
@@ -1043,6 +892,14 @@ async function handleDemoRequest<T>(
     const yearMonth = queryParams?.yearMonth;
     const status = queryParams?.status as SubmissionStatus | undefined;
     let filtered = mockSubmissions;
+    if (!status) {
+      // サーバーと同じ: 出勤したのに提出していない人も「未提出」として入れる（デモは先月分だけ）
+      const now = new Date();
+      const prevYm = fmtDate(new Date(now.getFullYear(), now.getMonth() - 1, 1)).slice(0, 7);
+      filtered = [...mockSubmissions, ...mockStaff
+        .filter(s => s.status === 'active' && !mockSubmissions.some(x => x.staffId === s.staffId && x.yearMonth === prevYm))
+        .map(s => ({ staffId: s.staffId, staffName: s.name, yearMonth: prevYm, status: 'draft' as const }))];
+    }
     if (yearMonth) filtered = filtered.filter(s => s.yearMonth === yearMonth);
     if (status) filtered = filtered.filter(s => s.status === status);
     return { success: true, data: filtered as unknown as T };
@@ -1055,7 +912,7 @@ async function handleDemoRequest<T>(
     if (sub) {
       sub.status = 'approved';
       sub.reviewedAt = new Date().toISOString();
-      sub.reviewedBy = String(body?.reviewedBy || '');
+      sub.reviewedBy = mockAdmin.name;
     }
     return { success: true, data: undefined as unknown as T };
   }
@@ -1067,7 +924,7 @@ async function handleDemoRequest<T>(
     if (sub) {
       sub.status = 'rejected';
       sub.reviewedAt = new Date().toISOString();
-      sub.reviewedBy = String(body?.reviewedBy || '');
+      sub.reviewedBy = mockAdmin.name;
       sub.rejectionReason = String(body?.rejectionReason || '');
     }
     return { success: true, data: undefined as unknown as T };
@@ -1081,7 +938,11 @@ async function handleDemoRequest<T>(
     ensureDemoShifts(Number(year), Number(month));
     const key = `${year}-${month}`;
     const all = mockShifts[key] || [];
-    const filtered = staffId ? all.filter(s => s.staffId === staffId) : all;
+    // サーバーと同じ: 1 人分のときだけ、有給の申請が承認待ちの日に印を付ける
+    const isLeavePending = (s: Shift) => mockPaidLeaveRequests.some(r => r.staffId === s.staffId && r.leaveDate === s.date && r.status === 'pending');
+    const filtered = staffId
+      ? all.filter(s => s.staffId === staffId).map(s => isLeavePending(s) ? { ...s, paidLeavePending: true } : s)
+      : all;
     return {
       success: true,
       data: { exists: !!mockShifts[key], shifts: filtered } as unknown as T,
@@ -1089,7 +950,7 @@ async function handleDemoRequest<T>(
   }
 
   // --- Password ---
-  if (action === 'password/change' || action === 'password/reset') {
+  if (action === 'password/change') {
     return { success: true, data: undefined as unknown as T };
   }
 
@@ -1122,17 +983,21 @@ async function handleDemoRequest<T>(
     return { success: true, data: undefined as unknown as T };
   }
 
-  // --- Attendance history ---
-  if (action === 'attendance/history') {
-    const staffId = queryParams?.staffId;
-    const date = queryParams?.date;
-    let filtered = mockEditHistory;
-    if (staffId) filtered = filtered.filter(h => h.editedBy === staffId);
-    if (date) {
-      const filterDate = date;
-      filtered = filtered.filter(h => h.editedAt.startsWith(filterDate));
-    }
-    return { success: true, data: filtered as unknown as T };
+  // --- 管理者のホーム ---
+  if (action === 'dashboard/summary') {
+    demoSyncShiftPaidLeave();
+    const summary: DashboardSummary = {
+      staff: mockStaff,
+      today: mockTodayRecords,
+      counts: {
+        pendingApplications: mockApplications.filter(a => a.status === 'pending').length,
+        pendingSubmissions: mockSubmissions.filter(s => s.status === 'submitted').length,
+        pendingPaidLeave: mockPaidLeaveRequests.filter(r => r.status === 'pending').length,
+        pendingShiftRequests: mockShiftRequests.filter(r => r.offDays.some(d => d.status === 'pending')).length,
+        paidLeaveRecount: 0,
+      },
+    };
+    return { success: true, data: summary as unknown as T };
   }
 
   // --- Shift Requests ---
@@ -1154,6 +1019,17 @@ async function handleDemoRequest<T>(
     );
     const existingOffDays = existingIdx !== -1 ? mockShiftRequests[existingIdx].offDays : [];
 
+    // サーバーと同じ: 画面を開いた後に、承認待ちの日が変わっていたら上書きしない
+    const seenPending = body?.seenPending as ShiftRequestSeenPending | undefined;
+    const pendingOff = existingOffDays.filter(d => d.status === 'pending').map(d => d.date);
+    const pendingPaid = mockPaidLeaveRequests
+      .filter(r => r.staffId === staffId && r.status === 'pending' && r.leaveDate.startsWith(`${targetYearMonth}-`))
+      .map(r => r.leaveDate);
+    const isChanged = (before: string[] | undefined, now: string[]) => !!before && [...before].sort().join() !== now.sort().join();
+    if (isChanged(seenPending?.offDays, pendingOff) || isChanged(seenPending?.paidLeave, pendingPaid)) {
+      return { success: false, error: 'この月の希望は、画面を開いた後に変わっています。画面を読み込み直してから、もう一度送信してください' };
+    }
+
     // 有給: サーバー（planPaidLeaveSync_）と同じ確認をしてから反映する
     let paidResult: { added: number; withdrawn: number } | null = null;
     if (paidLeaveDates) {
@@ -1172,7 +1048,7 @@ async function handleDemoRequest<T>(
       const after = [...paidSet].filter(d => !approvedInMonth.has(d)).length;
       const limit = balance - pendingOther;
       if (after > Math.max(limit, pendingInMonth.length)) {
-        return { success: false, error: `有給の残り日数が足りません（残り ${balance} 日${pendingOther ? `・ほかの月の承認待ち ${pendingOther} 日` : ''}。この月に申請できるのは ${Math.max(0, limit)} 日までです）` };
+        return { success: false, error: '有給の日数が足りないため、選んだ日をすべては申請できません。管理者に相談してください。' };
       }
       const activeDates = new Set([...approvedInMonth, ...pendingInMonth.map(r => r.leaveDate)]);
       const toAdd = [...paidSet].filter(d => !activeDates.has(d)).sort();
@@ -1300,19 +1176,29 @@ export const staffApi = {
   getDetails: (staffId: string): Promise<ApiResponse<Staff>> =>
     apiRequest('staff/detail', undefined, { staffId }),
 
-  create: (staff: Omit<Staff, 'staffId'>): Promise<ApiResponse<{ staffId: string }>> =>
+  // leaveCheckedFor・leaveCheckedBalance: 入社日から数え直した有給の残日数を確かめてもらったときの、入社日と残日数
+  // （ApiResponse の leaveCheck を見せた後に送る。保存するまでに数え直した結果が変わっていたら、もう一度 leaveCheck が返る）
+  create: (
+    staff: Partial<Staff> & { password: string; leaveCheckedFor?: string; leaveCheckedBalance?: number }
+  ): Promise<ApiResponse<{ staffId: string }>> =>
     apiRequest('staff', staff as unknown as Record<string, unknown>),
 
   // paidLeaveBalanceBefore: 画面を開いたときの有給残日数。サーバーの値と違えば（付与・承認で変わっていれば）
   // 上書きせずにエラーにする。有給残日数を変えないときは paidLeaveBalance を送らないこと。
+  // before: 変えた項目の、画面を開いたときの値。ほかの画面で変わっていれば、保存されずエラーになる
+  // payFromMonth: 月給・交通費・標準報酬月額・雇用保険を、何月分の給与から変えるか（'YYYY-MM'）。
   update: (
     staffId: string,
-    data: Partial<Staff> & { password?: string; paidLeaveBalanceBefore?: number }
+    data: Partial<Staff> & {
+      password?: string;
+      before?: Partial<Staff>;
+      paidLeaveBalanceBefore?: number | null;
+      payFromMonth?: string;
+      leaveCheckedFor?: string;
+      leaveCheckedBalance?: number;
+    }
   ): Promise<ApiResponse<void>> =>
     apiRequest('staff/update', { staffId, ...data } as unknown as Record<string, unknown>),
-
-  delete: (staffId: string): Promise<ApiResponse<void>> =>
-    apiRequest('staff/delete', { staffId }),
 };
 
 // Attendance API (no GPS)
@@ -1324,9 +1210,7 @@ export const attendanceApi = {
     staffId: string,
     type: ClockType
   ): Promise<ApiResponse<{ success: boolean; today?: TodayAttendance; gate?: ClockGate }>> => {
-    const now = new Date();
-    const timestamp = `${fmtDate(now)}T${fmtTime(now.getHours(), now.getMinutes())}:${String(now.getSeconds()).padStart(2, '0')}`;
-    return apiRequest('clock', { staffId, type, timestamp });
+    return apiRequest('clock', { staffId, type, timestamp: new Date().toISOString() });
   },
 
   getToday: (staffId: string): Promise<ApiResponse<TodayAttendance>> =>
@@ -1342,27 +1226,10 @@ export const attendanceApi = {
       year: String(year),
       month: String(month),
     }),
-
-  update: (
-    date: string,
-    staffId: string,
-    field: string,
-    value: string | number,
-    options?: { reason?: string; editorId?: string; editorRole?: 'staff' | 'admin' }
-  ): Promise<ApiResponse<void>> =>
-    apiRequest('attendance/update', {
-      date, staffId, field, value,
-      reason: options?.reason,
-      editorId: options?.editorId,
-      editorRole: options?.editorRole || 'staff',
-    }),
-
-  getHistory: (params: { staffId?: string; date?: string }): Promise<ApiResponse<ClockEditHistory[]>> =>
-    apiRequest('attendance/history', undefined, {
-      ...(params.staffId ? { staffId: params.staffId } : {}),
-      ...(params.date ? { date: params.date } : {}),
-    }),
 };
+
+// 承認・却下では、画面に出ていた状態（seenStatus）も送る。ほかの画面で変わっていれば、
+// サーバーは保存せずにエラーにする（知らないうちに変わった内容を、古い画面から承認・却下しないように）。
 
 // Paid leave API
 export const paidLeaveApi = {
@@ -1373,12 +1240,14 @@ export const paidLeaveApi = {
     apiRequest('paid-leave/request', { staffId, leaveDate }),
 
   // reason: 却下理由など（任意）。備考に保存される。
+  // 承認したときと、承認済みを取り消したときは、その後の残日数（balance）が返る
   updateStatus: (
     requestId: string,
     status: 'approved' | 'rejected',
+    seenStatus: PaidLeaveStatus,
     reason?: string
-  ): Promise<ApiResponse<void>> =>
-    apiRequest('paid-leave/update', reason !== undefined ? { requestId, status, reason } : { requestId, status }),
+  ): Promise<ApiResponse<{ balance?: number }>> =>
+    apiRequest('paid-leave/update', { requestId, status, seenStatus, ...(reason !== undefined && { reason }) }),
 
   getAll: (): Promise<ApiResponse<PaidLeaveRequest[]>> =>
     apiRequest('paid-leave/all'),
@@ -1392,76 +1261,72 @@ export const paidLeaveApi = {
     apiRequest('paid-leave/register', remarks ? { staffId, leaveDate, remarks } : { staffId, leaveDate }),
 };
 
-// Salary API
-export const salaryApi = {
-  get: (staffId: string, year: number, month: number): Promise<ApiResponse<SalaryRecord>> =>
-    apiRequest('salary', undefined, {
-      staffId,
-      year: String(year),
-      month: String(month),
-    }),
+// 給与 API（管理者。payslip だけは本人も見られる）
+export const payrollApi = {
+  month: (year: number, month: number): Promise<ApiResponse<PayrollMonth>> =>
+    apiRequest('payroll/month', { year, month }),
 
-  calculate: (year: number, month: number): Promise<ApiResponse<SalaryRecord[]>> =>
-    apiRequest('salary/calculate', { year, month }),
-
-  getPdf: (staffId: string, year: number, month: number): string =>
-    `${API_BASE_URL}?action=salary/pdf&staffId=${staffId}&year=${year}&month=${month}`,
-
-  getAllPdf: (year: number, month: number): string =>
-    `${API_BASE_URL}?action=salary/pdf-all&year=${year}&month=${month}`,
-};
-
-// Incentive API
-export const incentiveApi = {
-  create: (
-    staffId: string,
+  // netPay には画面で見た差引支給額を送る。サーバーで計算し直した額と違えば、誰も確定しない
+  finalize: (
     year: number,
     month: number,
-    itemName: string,
-    amount: number,
-    remarks?: string
-  ): Promise<ApiResponse<void>> =>
-    apiRequest('incentive', { staffId, year, month, itemName, amount, remarks }),
+    payDate: string,
+    staff: { staffId: string; netPay: number }[]
+  ): Promise<ApiResponse<{ finalized: number }>> =>
+    apiRequest('payroll/finalize', { year, month, payDate, staff }),
 
-  getMonthly: (year: number, month: number): Promise<ApiResponse<Incentive[]>> =>
-    apiRequest('incentive', undefined, {
-      year: String(year),
-      month: String(month),
-    }),
-};
+  // netPay には画面で見た差引支給額を送る。確定した内容がほかの画面で変わっていれば、取り消さない
+  reopen: (year: number, month: number, staffId: string, netPay?: number): Promise<ApiResponse<void>> =>
+    apiRequest('payroll/reopen', { year, month, staffId, netPay }),
 
-// Tax API
-export const taxApi = {
-  update: (
-    staffId: string,
+  // before には、画面を開いたときの inputs を送る。ほかの画面で変わっていれば、保存されずエラーになる
+  saveIncentives: (
     year: number,
     month: number,
-    incomeTax: number,
-    residentTax: number
+    staffId: string,
+    before: PayrollItem['inputs'],
+    incentives: PayrollIncentive[]
   ): Promise<ApiResponse<void>> =>
-    apiRequest('tax', { staffId, year, month, incomeTax, residentTax }),
+    apiRequest('payroll/inputs', { year, month, staffId, before, incentives }),
 
-  getMonthly: (year: number, month: number): Promise<ApiResponse<TaxManual[]>> =>
-    apiRequest('tax', undefined, {
-      year: String(year),
-      month: String(month),
-    }),
+  // taxableAmount: 税額を調べたときの「社会保険料を引いた後の額」。後で変わると、画面で知らせる
+  saveTax: (
+    year: number,
+    month: number,
+    staffId: string,
+    before: PayrollItem['inputs'],
+    tax: { incomeTax: number; residentTax: number; yearEndAdjustment: number; taxableAmount?: number }
+  ): Promise<ApiResponse<void>> =>
+    apiRequest('payroll/inputs', { year, month, staffId, before, ...tax }),
+
+  settings: (): Promise<ApiResponse<{ settings: PayrollSettings[]; rates: PayrollRates[] }>> =>
+    apiRequest('payroll/settings', {}),
+
+  // before には、欄に入れたときの登録の一覧を送る。ほかの画面で変わっていれば、保存されずエラーになる
+  saveSettings: (settings: PayrollSettings, before: PayrollSettings[]): Promise<ApiResponse<void>> =>
+    apiRequest('payroll/settings/save', { ...settings, before }),
+
+  saveRates: (rates: PayrollRates, before: PayrollRates[]): Promise<ApiResponse<void>> =>
+    apiRequest('payroll/rates/save', { ...rates, before }),
+
+  // 確定した給与明細。まだなければ slip は null
+  payslip: (year: number, month: number): Promise<ApiResponse<{ slip: PayrollSlip | null }>> =>
+    apiRequest('payroll/payslip', { year, month }),
 };
 
 // Bulk Attendance API
 export const bulkAttendanceApi = {
-  save: (
-    staffId: string,
-    year: number,
-    month: number,
-    rows: BulkAttendanceRow[]
-  ): Promise<ApiResponse<{ saved: number }>> =>
-    apiRequest('attendance/bulk-save', {
-      staffId,
-      year,
-      month,
-      rows: rows as unknown as Record<string, unknown>[],
-    } as unknown as Record<string, unknown>),
+  // 変えた日だけを送る。before は画面を開いたときの内容で、今の内容と違えば（ほかの端末で変わっていれば）
+  // 何も保存されずエラーになる
+  save: (params: {
+    staffId: string;
+    year: number;
+    month: number;
+    rows: (BulkAttendanceRow & { before: BulkAttendanceRow })[];
+    editorRole?: 'admin';
+    reason?: string;
+  }): Promise<ApiResponse<{ saved: number }>> =>
+    apiRequest('attendance/bulk-save', { ...params }),
 
   get: (
     staffId: string,
@@ -1473,15 +1338,6 @@ export const bulkAttendanceApi = {
       year: String(year),
       month: String(month),
     }),
-};
-
-// Insurance rates API
-export const insuranceApi = {
-  get: (): Promise<ApiResponse<{ rates: InsuranceRates; history: InsuranceRates[] }>> =>
-    apiRequest('insurance-rates'),
-
-  update: (rates: Omit<InsuranceRates, 'updatedAt' | 'updatedBy'>): Promise<ApiResponse<void>> =>
-    apiRequest('insurance-rates', rates as unknown as Record<string, unknown>),
 };
 
 // Applications API
@@ -1506,11 +1362,11 @@ export const applicationApi = {
       ...(params?.yearMonth ? { yearMonth: params.yearMonth } : {}),
     }),
 
-  approve: (id: string, reviewedBy: string): Promise<ApiResponse<void>> =>
-    apiRequest('applications/approve', { id, reviewedBy }),
+  approve: (id: string, seenStatus: ApplicationStatus): Promise<ApiResponse<void>> =>
+    apiRequest('applications/approve', { id, seenStatus }),
 
-  reject: (id: string, reviewedBy: string, rejectionReason: string): Promise<ApiResponse<void>> =>
-    apiRequest('applications/reject', { id, reviewedBy, rejectionReason }),
+  reject: (id: string, seenStatus: ApplicationStatus, rejectionReason: string): Promise<ApiResponse<void>> =>
+    apiRequest('applications/reject', { id, seenStatus, rejectionReason }),
 };
 
 // Monthly Submission API
@@ -1534,16 +1390,16 @@ export const submissionApi = {
       ...(params?.status ? { status: params.status } : {}),
     }),
 
-  approve: (staffId: string, yearMonth: string, reviewedBy: string): Promise<ApiResponse<void>> =>
-    apiRequest('submissions/approve', { staffId, yearMonth, reviewedBy }),
+  approve: (staffId: string, yearMonth: string, seenStatus: SubmissionStatus): Promise<ApiResponse<void>> =>
+    apiRequest('submissions/approve', { staffId, yearMonth, seenStatus }),
 
   reject: (
     staffId: string,
     yearMonth: string,
-    reviewedBy: string,
+    seenStatus: SubmissionStatus,
     rejectionReason: string
   ): Promise<ApiResponse<void>> =>
-    apiRequest('submissions/reject', { staffId, yearMonth, reviewedBy, rejectionReason }),
+    apiRequest('submissions/reject', { staffId, yearMonth, seenStatus, rejectionReason }),
 };
 
 // Shifts API
@@ -1552,7 +1408,7 @@ export const shiftApi = {
     staffId: string,
     year: number,
     month: number
-  ): Promise<ApiResponse<{ exists: boolean; shifts: Shift[] }>> =>
+  ): Promise<ApiResponse<{ exists: boolean; shifts: Shift[]; outsideDates?: string[] }>> =>
     apiRequest('shifts/staff-month', undefined, {
       staffId,
       year: String(year),
@@ -1570,9 +1426,6 @@ export const shiftApi = {
 export const passwordApi = {
   change: (email: string, oldPassword: string, newPassword: string): Promise<ApiResponse<void>> =>
     apiRequest('password/change', { email, oldPassword, newPassword }),
-
-  reset: (email: string, newPassword: string): Promise<ApiResponse<void>> =>
-    apiRequest('password/reset', { email, newPassword }),
 };
 
 // Shift request API (希望休 申請)
@@ -1580,11 +1433,13 @@ export const shiftRequestApi = {
   // スタッフが提出。target_year_month は 'YYYY-MM'。offDays は希望休として申請する日のリスト。
   // paidLeaveDates: 同じ月に有給として申請する日（YYYY-MM-DD）。指定すると有給の申請も同時に反映される
   // （新しく選んだ日は承認待ちで追加、外した承認待ちの日は取り下げ）。残日数が足りなければ何も保存されない。
+  // seenPending: 画面が読み込んだときに承認待ちだった日。サーバーの今の内容と違えば何も保存されない。
   submit: (params: {
     staffId: string;
     targetYearMonth: string;
     offDays: import('../types').ShiftRequestOffDay[];
     paidLeaveDates?: string[];
+    seenPending?: ShiftRequestSeenPending;
     remarks?: string;
   }): Promise<ApiResponse<{ id: string; paidLeave?: { added: number; withdrawn: number } | null }>> =>
     apiRequest('shift-requests/submit', params as unknown as Record<string, unknown>),
@@ -1608,6 +1463,7 @@ export const shiftRequestApi = {
     targetYearMonth: string;
     date: string;
     status: 'approved' | 'rejected';
+    seenStatus: import('../types').ShiftRequestDayStatus;
     rejectionReason?: string;
     reviewedBy?: string;
   }): Promise<ApiResponse<void>> =>
@@ -1622,65 +1478,26 @@ export const adminApi = {
   create: (params: { name: string; email: string; password: string }): Promise<ApiResponse<{ adminId: string }>> =>
     apiRequest('admins', params as unknown as Record<string, unknown>),
 
-  update: (params: {
+  update: async (params: {
     adminId: string;
     name?: string;
     email?: string;
     password?: string;
-  }): Promise<ApiResponse<void>> =>
-    apiRequest('admins/update', params as unknown as Record<string, unknown>),
+  }): Promise<ApiResponse<{ token?: string }>> => {
+    const response = await apiRequest<{ token?: string }>('admins/update', params as unknown as Record<string, unknown>);
+    // 自分のパスワードを変えると、それまでの印は使えなくなる。返ってきた新しい印に入れ替えて、そのまま使えるようにする
+    if (response.data?.token) renewToken(response.data.token);
+    return response;
+  },
 
   delete: (adminId: string): Promise<ApiResponse<void>> =>
     apiRequest('admins/delete', { adminId }),
 };
 
-// 管理者ダッシュボードのまとめ取得。
-// 以前はスタッフ一覧・人数分の今日の勤怠・承認待ち4種類を別々に取得していた（4人なら9回）のを
-// 1回にまとめる。サーバーが未対応（古いバージョン）の場合は、従来どおり個別に取得して
-// 同じ形に組み立てる（画面とサーバーの反映タイミングがずれても表示できるように）。
+// 管理者ダッシュボードのまとめ取得（スタッフ一覧・今日の勤怠・承認待ちの件数を 1 回で受け取る）
 export const dashboardApi = {
-  summary: async (): Promise<ApiResponse<DashboardSummary>> => {
-    const res = await apiRequest<DashboardSummary>('dashboard/summary');
-    if (res.success && res.data && res.data.counts) return res;
-    return dashboardSummaryFallback();
-  },
+  summary: (): Promise<ApiResponse<DashboardSummary>> => apiRequest('dashboard/summary'),
 };
-
-async function dashboardSummaryFallback(): Promise<ApiResponse<DashboardSummary>> {
-  const staffRes = await staffApi.getList();
-  if (!staffRes.success || !staffRes.data) {
-    return { success: false, error: staffRes.error || 'スタッフ情報の取得に失敗しました' };
-  }
-  const staff = staffRes.data;
-  const active = staff.filter(s => s.status === 'active');
-  const [todays, appsRes, subsRes, leaveRes, shiftReqRes] = await Promise.all([
-    Promise.all(active.map(s => attendanceApi.getToday(s.staffId))),
-    applicationApi.list({ status: 'pending' }),
-    submissionApi.list({ status: 'submitted' }),
-    paidLeaveApi.getAll(),
-    shiftRequestApi.list(),
-  ]);
-  const today: Record<string, TodayAttendance> = {};
-  active.forEach((s, i) => {
-    const t = todays[i];
-    if (t.success && t.data) today[s.staffId] = t.data;
-  });
-  return {
-    success: true,
-    data: {
-      staff,
-      today,
-      counts: {
-        pendingApplications: appsRes.success && appsRes.data ? appsRes.data.length : null,
-        pendingSubmissions: subsRes.success && subsRes.data ? subsRes.data.length : null,
-        pendingPaidLeave: leaveRes.success && leaveRes.data ? leaveRes.data.filter(r => r.status === 'pending').length : null,
-        pendingShiftRequests: shiftReqRes.success && shiftReqRes.data
-          ? shiftReqRes.data.filter(r => (r.offDays || []).some(d => d.status === 'pending')).length
-          : null,
-      },
-    },
-  };
-}
 
 export default {
   dashboard: dashboardApi,
@@ -1692,10 +1509,7 @@ export default {
   submission: submissionApi,
   shift: shiftApi,
   paidLeave: paidLeaveApi,
-  salary: salaryApi,
-  incentive: incentiveApi,
-  tax: taxApi,
-  insurance: insuranceApi,
+  payroll: payrollApi,
   password: passwordApi,
   adminMgmt: adminApi,
 };

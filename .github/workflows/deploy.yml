@@ -1,12 +1,10 @@
 name: Deploy to GitHub Pages
 
+# 本番に公開するのは、本番のブランチ（既定のブランチ）だけ
 on:
   push:
     branches:
-      - main
       - claude/attendance-tracking-app-PquFH
-      - claude/attendance-app-agent-team-qHNS3
-      - claude/attendance-app-agent-team-3Fgln
   workflow_dispatch:
 
 permissions:
@@ -20,6 +18,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -32,6 +31,10 @@ jobs:
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
+      # テストに失敗するとサーバー（gas/）は反映されないので、画面だけが新しくならないように、ここでも止める
+      - name: Test
+        run: node --test tests/gas/*.test.mjs
+
       - name: Install dependencies
         working-directory: frontend
         run: npm ci
@@ -40,8 +43,14 @@ jobs:
         working-directory: frontend
         env:
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
-          VITE_DEMO_MODE: ${{ vars.VITE_DEMO_MODE || 'true' }}
-        run: npm run build
+          VITE_DEMO_MODE: ${{ vars.VITE_DEMO_MODE || 'false' }}
+        run: |
+          # 接続先の設定が消えていたら、動かない画面を公開せずに止める
+          if [ -z "$VITE_API_BASE_URL" ] && [ "$VITE_DEMO_MODE" != "true" ]; then
+            echo "::error::Repository variable VITE_API_BASE_URL is not set."
+            exit 1
+          fi
+          npm run build
 
       - name: Setup Pages
         uses: actions/configure-pages@v4
