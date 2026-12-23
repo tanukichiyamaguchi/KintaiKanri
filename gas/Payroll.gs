@@ -330,6 +330,7 @@ function buildWorkDays_(src, staff) {
     const readable = !!shift && !shift.isTentative && !shift.parseError && !shift.isAbsence;
     const absence = (applications[date] || []).find(function (a) { return a.type === 'absence' && a.status === 'approved'; });
     const leaveStatuses = (leaves[date] || []).map(function (r) { return r.status; });
+    const employed = isEmployedOn_(date, hired, retired);
     days.push(Object.assign(facts, {
       date: date,
       weekday: d.getDay(),
@@ -337,8 +338,8 @@ function buildWorkDays_(src, staff) {
       inMonth: n >= 1,
       dailyMinutes: dailyMinutesOf(n >= 1 ? src.settings : src.previousSettings), // その日の「1 日の所定労働時間」
       past: date < src.today,
-      employed: isEmployedOn_(date, hired, retired),
-      duplicated: rows.length > 1,
+      employed: employed,
+      duplicated: rows.length > 1 && (employed || rows.some(hasAttendance_)), // 在籍していない日は、時刻のない行だけなら計算に関係しない
       overlapped: workedPastMidnight && !!facts.clockIn && facts.clockIn < dayBefore.clockOut, // 前の日の勤務が終わる前に出勤している
       remarks: attendanceEntryFromRow_(rows[0]).remarks.trim(),
       shift: shift,
@@ -1313,7 +1314,7 @@ function nextMonthIssues_(src) {
       const row = finalizedRowOf_(after, staff.staff_id);
       if (!row) return;
       if (isChangedAfterFinalized_(after, staff, row, calculatePayroll_(after, staff).slip)) changed.push(staff.name);
-      if (buildWorkDays_(after, staff).some(function (d) { return d.inMonth && d.overlapped; })) overlapped.push(staff.name);
+      if (buildWorkDays_(after, staff).some(function (d) { return d.date === next + '-01' && d.overlapped; })) overlapped.push(staff.name);
     });
   } catch (e) {
     return [warning('確定した給与が、今の内容と合っているか確かめられませんでした: ' + e.message)]; // 翌月のシートの誤りで、この月の画面を止めない

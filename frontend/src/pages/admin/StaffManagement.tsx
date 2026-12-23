@@ -233,18 +233,19 @@ function StaffForm({ staff, saving, onClose, onDone }: DialogProps & { staff?: S
   const [values, setValues] = useState(initial);
   const [password, setPassword] = useState('');
   const [payFromMonth, setPayFromMonth] = useState('');
-  // 入社日から数え直した有給の残日数を、保存する前に確かめてもらう
-  const [leaveCheck, setLeaveCheck] = useState<{ hireDate: string; message: string; balanceText: string } | null>(null);
+  // 入社日から数え直した有給の残日数を、保存する前に確かめてもらう（beforeText: 確かめてもらう前の、残日数の欄の値）
+  const [leaveCheck, setLeaveCheck] = useState<{ hireDate: string; message: string; balanceText: string; beforeText: string } | null>(null);
   const { isSaving, error, setError, save } = saving;
 
   const set = <K extends keyof FormValues>(key: K, value: FormValues[K]) => setValues(prev => ({ ...prev, [key]: value }));
   const isChanged = (key: keyof FormValues) => values[key].trim() !== initial[key];
-  // 入社日・退職日・在籍状況を変え直したら、確かめ直す（自動で入れた残日数は元に戻す）
+  // 入社日・退職日・在籍状況を変え直したら、確かめ直す。残日数の欄も、確かめる前の値に戻す
+  // （確かめた残日数から手で直した数字も、変え直す前の日付をもとにしているので残さない）
   const setLeaveBasis = (change: Partial<Pick<FormValues, 'hireDate' | 'retireDate' | 'status'>>) => {
     setValues(prev => ({
       ...prev,
       ...change,
-      ...(prev.paidLeaveBalance === leaveCheck?.balanceText && { paidLeaveBalance: initial.paidLeaveBalance }),
+      ...(leaveCheck && { paidLeaveBalance: leaveCheck.beforeText }),
     }));
     setLeaveCheck(null);
   };
@@ -281,7 +282,7 @@ function StaffForm({ staff, saving, onClose, onDone }: DialogProps & { staff?: S
       if (value === null) return setError('有給残日数を数字で入力してください');
       fields.paidLeaveBalance = value;
     }
-    if (leaveCheck) fields.leaveCheckedFor = leaveCheck.hireDate;
+    if (leaveCheck) Object.assign(fields, { leaveCheckedFor: leaveCheck.hireDate, leaveCheckedBalance: Number(leaveCheck.balanceText) });
     if (isChanged('standardMonthly')) {
       const value = values.standardMonthly;
       fields.standardMonthly = value === '' || value === NOT_ENROLLED ? value : Number(value);
@@ -296,10 +297,11 @@ function StaffForm({ staff, saving, onClose, onDone }: DialogProps & { staff?: S
     if (res.success) return onDone(staff ? 'スタッフ情報を更新しました' : 'スタッフを登録しました');
     if (res.leaveCheck) {
       const balanceText = String(res.leaveCheck.balance);
+      const beforeText = leaveCheck?.beforeText ?? values.paidLeaveBalance;
       setError('');
-      setLeaveCheck({ hireDate: res.leaveCheck.hireDate, message: res.error ?? '', balanceText });
-      // 管理者がもう直してある残日数は、そのまま使う
-      if (!isChanged('paidLeaveBalance')) set('paidLeaveBalance', balanceText);
+      setLeaveCheck({ hireDate: res.leaveCheck.hireDate, message: res.error ?? '', balanceText, beforeText });
+      // 確かめてもらう前に、管理者がもう直してある残日数は、そのまま使う
+      if (values.paidLeaveBalance !== beforeText || !isChanged('paidLeaveBalance')) set('paidLeaveBalance', balanceText);
     }
   };
 

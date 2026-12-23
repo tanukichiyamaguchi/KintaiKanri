@@ -160,6 +160,46 @@ test('もう付いた付与より前の退職日を入れたら、数え直し�
   assert.deepEqual(seen(), [10, [['付与', '2026-07-05']]]);
   assert.equal(update(shop, { retireDate: '2026-06-30', leaveCheckedFor: '2026-01-05', paidLeaveBalance: 0, paidLeaveBalanceBefore: 10 }).success, true);
   assert.deepEqual(seen(), [0, [['取消', '2026-07-05'], ['開始', '2026-07-06']]]);
+
+  // 退職日より後にあるのが「調整」の記録だけなら、取り消す付与はないので、そのまま
+  const adjusted = createShop({ now: '2026-08-10 12:00' });
+  adjusted.setStaff(ICHIRO, { paid_leave_balance: 0 });
+  assert.equal(overview(adjusted).balance, 10);
+  assert.equal(update(adjusted, { paidLeaveBalance: 9 }).success, true);
+  assert.equal(update(adjusted, { retireDate: '2026-07-31' }).success, true);
+  assert.equal(overview(adjusted).balance, 9);
+});
+
+test('退職日を入れたときの確認: 時効になった付与しかない人に「まだありません」と言わない。退職日より後の有給は、退職日も確かめてもらう', () => {
+  const shop = createShop({ now: '2026-07-10 12:00' });
+  shop.setStaff(ICHIRO, { hire_date: '2022-06-01', paid_leave_balance: 0 });
+  assert.equal(overview(shop).balance, 26); // 2024-12-01 の 12 日と 2025-12-01 の 14 日
+  const { error, leaveCheck } = update(shop, { retireDate: '2024-03-31' }); // 2022-12-01 と 2023-12-01 の付与は、どちらも時効
+  assert.equal(leaveCheck.balance, 0);
+  assert.match(error, /\n・付与: いま使えるものはありません\n・退職日（2024年3月31日）より後の付与は、数えていません\n/);
+
+  const later = createShop({ now: '2026-07-06 12:00' });
+  later.setStaff(ICHIRO, { paid_leave_balance: 0 });
+  assert.equal(overview(later).balance, 10);
+  for (const leaveDate of ['2026-07-08', '2026-07-09']) assert.equal(later.admin('paid-leave/register', { staffId: ICHIRO, leaveDate }).success, true);
+  assert.match(update(later, { retireDate: '2026-06-30' }).error,
+    /\n・残日数: -2 日（いまの値は 8 日）\n・付与日より前か、残りがない日の有給: 2026年7月8日、2026年7月9日（入社日・退職日と、この日の有給が正しいか確かめてください）\n/);
+});
+
+test('数え直しの確認: 見せた残日数が、保存するまでに変わっていたら（付与日を越えたときなど）、もう一度確かめてもらう', () => {
+  const shop = createShop({ now: '2026-07-04 23:58' });
+  shop.setStaff(ICHIRO, { hire_date: '2026-06-01', paid_leave_balance: 0 });
+  const save = more => update(shop, { hireDate: '2025-01-05', paidLeaveBalanceBefore: 0, ...more });
+  assert.equal(save({}).leaveCheck.balance, 10); // 2025-07-05 の付与
+  shop.now('2026-07-05 00:01'); // 2 回目（11 日）の付与日
+  const again = save({ leaveCheckedFor: '2025-01-05', leaveCheckedBalance: 10, paidLeaveBalance: 10 });
+  assert.deepEqual(again.leaveCheck, { hireDate: '2025-01-05', balance: 21 });
+  assert.match(again.error, /^確かめている間に、数え直した残日数が変わりました。もう一度確かめてください。\n入社日 2025年1月5日 から有給を数え直しました。\n・付与: 2025年7月5日に 10 日/);
+  assert.deepEqual(ledger(shop), []);
+  // 確かめた残日数から手で引いた数字は、そのまま保存する
+  assert.equal(save({ leaveCheckedFor: '2025-01-05', leaveCheckedBalance: 21, paidLeaveBalance: 19 }).success, true);
+  assert.deepEqual(ledger(shop).map(r => r.slice(0, 3)), [['付与', '2025-07-05', 10], ['付与', '2026-07-05', 11], ['調整', '2026-07-05', -2], ['開始', '2026-07-05', 0]]);
+  assert.equal(overview(shop).balance, 19);
 });
 
 test('有給の画面の履歴: 本人の記録を、日付の新しい順に 30 件まで。同じ日の中は、後の記録が先', () => {

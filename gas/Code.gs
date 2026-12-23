@@ -10,7 +10,7 @@ const WEEKLY_HOURS = 44; // Beauty industry special measure
 
 // このコードのバージョン。Apps Script に最新コードが反映されているかを
 // メニュー「コードのバージョンを確認」で確認するための目印。
-const CODE_VERSION = '2026-12-23.5 (給与計算を作り直し: 残業は 1 日 8 時間超・週 44 時間超、令和 8 年度の保険料率、確定と給与明細 / 勤怠の休憩・実働はサーバーで計算し、修正の履歴を残す / 出勤簿に備考（有給・欠勤・遅刻など）を表示 / 有給の自動付与・シフト表の「有給」の自動登録・年 5 日の有給のお知らせ)';
+const CODE_VERSION = '2026-12-23.6 (給与計算を作り直し: 残業は 1 日 8 時間超・週 44 時間超、令和 8 年度の保険料率、確定と給与明細 / 勤怠の休憩・実働はサーバーで計算し、修正の履歴を残す / 出勤簿に備考（有給・欠勤・遅刻など）を表示 / 有給の自動付与・シフト表の「有給」の自動登録・年 5 日の有給のお知らせ)';
 
 // 月次出勤簿の提出期限: 毎月 7 日（前月分の出勤簿）。過ぎても打刻はできる
 const MONTHLY_SUBMISSION_DEADLINE_DAY = 7;
@@ -2781,7 +2781,7 @@ function paidLeaveRecordMatches_(hireYmd, ledger, todayYmd, retiredYmd) {
 
 /**
  * 入社日から数え直した結果が今の記録と違うときに、管理者に残日数を確かめてもらうための応答を返す。
- * 確かめ済み（leaveCheckedFor に、見せた入社日が入っている）か、違いがなければ null。
+ * 確かめ済み（leaveCheckedFor に見せた入社日、leaveCheckedBalance に見せた残日数が入っている）か、違いがなければ null。
  *  balance: 今の残日数（セルの値のまま。数として読めないときは、違いがあるとみなす）
  *  staff:   保存した後のスタッフの行（新しく登録する人は、まだ行がないので省略する）
  */
@@ -2790,7 +2790,10 @@ function paidLeaveCheck_(body, hireYmd, recount, ledger, balance, staff) {
   const isSame = recount.balance === paidLeaveBalanceFromCell_(balance)
     && recount.grants.every(function (g) { return recorded[g.grantNo] === g.date; })
     && Object.keys(recorded).every(function (n) { return recorded[n] === paidLeaveGrantDate_(hireYmd, Number(n)); });
-  if (isSame || body.leaveCheckedFor === hireYmd) return null;
+  const isChecked = body.leaveCheckedFor === hireYmd;
+  // 確かめてもらっている間に、付与日を越えた・ほかの画面で退職日が入ったなどで、見せた残日数と変わったとき（送らない古い画面では確かめない）
+  const isStale = isChecked && body.leaveCheckedBalance !== undefined && Number(body.leaveCheckedBalance) !== recount.balance;
+  if (!isStale && (isSame || isChecked)) return null;
 
   const person = staff || { staff_id: 'new', name: body.name, hire_date: hireYmd, retire_date: body.retireDate };
   const today = todayYmd_();
@@ -2799,12 +2802,15 @@ function paidLeaveCheck_(body, hireYmd, recount, ledger, balance, staff) {
   const lines = recount.grants.map(function (g) {
     return '・付与: ' + jpDate_(g.date) + 'に ' + g.days + ' 日（' + jpDate_(paidLeaveExpiresOn_(g.date)) + 'まで）';
   });
-  if (!lines.length) lines.push('・付与: まだありません（最初の付与は' + jpDate_(paidLeaveGrantDate_(hireYmd, 1)) + '）');
+  if (!lines.length) {
+    lines.push(recount.expired.length ? '・付与: いま使えるものはありません' : '・付与: まだありません（最初の付与は' + jpDate_(paidLeaveGrantDate_(hireYmd, 1)) + '）');
+  }
   if (retired && retired < today) lines.push('・退職日（' + jpDate_(retired) + '）より後の付与は、数えていません');
   lines.push('・このアプリに記録のある有給（予定も含む）: ' + recount.used + ' 日');
   lines.push('・残日数: ' + recount.balance + ' 日（いまの値は ' + paidLeaveBalanceLabel_(balance) + '）');
   if (recount.uncovered.length) {
-    lines.push('・付与日より前か、残りがない日の有給: ' + recount.uncovered.map(jpDate_).join('、') + '（入社日が正しいか確かめてください）');
+    lines.push('・付与日より前か、残りがない日の有給: ' + recount.uncovered.map(jpDate_).join('、')
+      + (retired ? '（入社日・退職日と、この日の有給が正しいか確かめてください）' : '（入社日が正しいか確かめてください）'));
   }
   if (adjusted) lines.push('・手で直した ' + (adjusted > 0 ? '+' : '') + adjusted + ' 日は、この残日数に入っていません');
   const inShift = shiftPaidLeaveToRegister_(person, today);
@@ -2818,7 +2824,8 @@ function paidLeaveCheck_(body, hireYmd, recount, ledger, balance, staff) {
   }
   return {
     success: false,
-    error: '入社日 ' + jpDate_(hireYmd) + ' から有給を数え直しました。\n' + lines.join('\n')
+    error: (isStale ? '確かめている間に、数え直した残日数が変わりました。もう一度確かめてください。\n' : '')
+      + '入社日 ' + jpDate_(hireYmd) + ' から有給を数え直しました。\n' + lines.join('\n')
       + '\nこのアプリに記録のない有給（登録する前に取った分など）があれば、その日数を引いて「有給休暇残日数」を直してください。よければ、もう一度保存してください。',
     leaveCheck: { hireDate: hireYmd, balance: recount.balance },
   };

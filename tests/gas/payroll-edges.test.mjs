@@ -204,6 +204,25 @@ test('在籍していない日の記録で一覧に出た人には、確定で�
   left.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-01-05', retire_date: '2026-10-31', status: 'inactive', monthly_salary: 208000 });
   left.gas.appendRow('有給休暇', ['row-1', HANAKO, '見本 花子', '2026-10-01', '2026-11-12(木)', '承認', '', '']);
   assert.equal(about(left.payroll('2026-11', HANAKO).issues.map(x => [x.level, x.message]), '出勤も有給も 1 日もありません').length, 1);
+
+  // 12/2 に入社した人の 11/30（12 月の最初の週に入る日）に、同じ日の行が 2 つある。時刻のある行がなければ、
+  // 11 月の一覧には出ないので（理由を見られない）、12 月も止めない
+  const december = second => {
+    const shop = createShop({ now: '2027-01-12 12:00' });
+    shop.setStaff(ICHIRO, { hire_date: '2026-12-02' });
+    shop.shift('2026-12', { [NAME]: weekdays('2026-12', FULL, [1]) });
+    shop.work('2026-12', ICHIRO, weekdays('2026-12', WORKED, [1]));
+    [['', '', 0, 'メモ'], second].forEach(times => shop.work('2026-11', ICHIRO, { 30: times }));
+    const of = (ym, text) => about((shop.payroll(ym).issues ?? []).map(x => [x.level, x.message]), text);
+    return [of('2026-11', '2 行以上'), of('2026-12', '前の月の勤怠に')];
+  };
+  assert.deepEqual(december(WORKED), [['同じ日の勤怠が 2 行以上あります: 11/30'],
+    ['前の月の勤怠に、直すことが残っています（この月の最初の週の、残業の判定に使います）: 11/30']]);
+  assert.deepEqual(december(['', '']), [[], []]);
+  // 在籍している日は、時刻のない行だけでも誤りにする（どちらの行を使うか分からないため）
+  const employed = november({ work: { 4: ['', '', 0, 'メモ'] } });
+  employed.work('2026-11', ICHIRO, { 4: ['', ''] });
+  assert.deepEqual(about(employed.payroll('2026-11').issues.map(x => [x.level, x.message]), '2 行以上'), ['同じ日の勤怠が 2 行以上あります: 11/4']);
 });
 
 test('前の日の勤務が終わる（翌日の時刻に退勤する）前に出勤している日があれば、時間が二重になるので確定できない', () => {

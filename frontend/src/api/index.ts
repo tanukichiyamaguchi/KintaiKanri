@@ -1176,8 +1176,11 @@ export const staffApi = {
   getDetails: (staffId: string): Promise<ApiResponse<Staff>> =>
     apiRequest('staff/detail', undefined, { staffId }),
 
-  // leaveCheckedFor: 入社日から数え直した有給の残日数を確かめた入社日（ApiResponse の leaveCheck を見せた後に送る）
-  create: (staff: Partial<Staff> & { password: string; leaveCheckedFor?: string }): Promise<ApiResponse<{ staffId: string }>> =>
+  // leaveCheckedFor・leaveCheckedBalance: 入社日から数え直した有給の残日数を確かめてもらったときの、入社日と残日数
+  // （ApiResponse の leaveCheck を見せた後に送る。保存するまでに数え直した結果が変わっていたら、もう一度 leaveCheck が返る）
+  create: (
+    staff: Partial<Staff> & { password: string; leaveCheckedFor?: string; leaveCheckedBalance?: number }
+  ): Promise<ApiResponse<{ staffId: string }>> =>
     apiRequest('staff', staff as unknown as Record<string, unknown>),
 
   // paidLeaveBalanceBefore: 画面を開いたときの有給残日数。サーバーの値と違えば（付与・承認で変わっていれば）
@@ -1192,6 +1195,7 @@ export const staffApi = {
       paidLeaveBalanceBefore?: number | null;
       payFromMonth?: string;
       leaveCheckedFor?: string;
+      leaveCheckedBalance?: number;
     }
   ): Promise<ApiResponse<void>> =>
     apiRequest('staff/update', { staffId, ...data } as unknown as Record<string, unknown>),
