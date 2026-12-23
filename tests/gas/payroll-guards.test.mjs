@@ -320,7 +320,7 @@ test('月初の週にかかる前の月の日に誤りがあれば確定でき�
     shop.setCell('勤怠_202611', row, column, value);
     return texts(shop.payroll('2026-12').monthIssues, 'error');
   };
-  const lost = /^勤怠_202611 に、スタッフIDか日付が正しくない行があります（この月の最初の週の残業の計算に入っていません。.*: .*202\d-1/;
+  const lost = /^勤怠_202611 に、スタッフIDか日付が正しくない行があります（この月の計算に入っていません。.*: .*202\d-1/;
   assert.match(monthErrors(21, 'スタッフID', 'S999999').join(), lost);
   assert.match(monthErrors(21, '日付', '2026-11-30(月)').join(), lost);
   assert.match(monthErrors(1, '日付', '2026-11-02(月)').join(), lost); // 日付を読めなければ、関係するかどうかも分からない
@@ -336,13 +336,17 @@ test('月初の週にかかる前の月の日に誤りがあれば確定でき�
   assert.deepEqual(withStranger(28), []);
 });
 
-test('1 日が日曜日の月は、前の月の行の誤りを気にしない。この月の日付に打ち間違えた行も、計算に入れない', () => {
+test('1 日が日曜日の月は、前の月の行の誤りを気にしない。前の月のシートにある、この月の日付の行は、計算に入れずに知らせる', () => {
   const shop = november(); // 2026/11/1 は日曜日
   shop.work('2026-10', 'S999999', { 31: WORKED });
-  shop.work('2026-10', ICHIRO, { 7: WORKED });
-  shop.setCell('勤怠_202610', 2, '日付', '2026-11-07'); // 10/7 の打ち間違い
   clean(shop);
-  assert.equal(shop.payroll('2026-11').slip.grossPay, 260000);
+  // 11/7 に働いた行を 10 月のシートに書いたのか、10/7 の打ち間違いかは、分からない
+  shop.work('2026-10', ICHIRO, { 7: WORKED });
+  shop.setCell('勤怠_202610', 2, '日付', '2026-11-07');
+  const { slip: november2, monthIssues: found } = shop.payroll('2026-11');
+  assert.equal(november2.grossPay, 260000);
+  assert.deepEqual(texts(found, 'error'), ['勤怠_202610 に、スタッフIDか日付が正しくない行があります（この月の計算に入っていません。直すか、行を消してください）: S100001 2026-11-07']);
+  assert.equal(shop.finalize('2026-11').success, false);
   // この月のシートに、前の月の日付で書かれた行は、確定できない誤りとして知らせる。二重には数えない
   const december = createShop({ now: '2027-01-10 12:00' });
   december.shift('2026-11', { [NAME]: weekdays('2026-11', FULL) });
@@ -396,6 +400,18 @@ test('前の月のシフト表に、この人の予定が見つからなけれ�
   assert.deepEqual(month()[1], [lost]);
   shop.setStaff(ICHIRO, { hire_date: '2026-12-01' });
   assert.deepEqual(month()[1], []);
+  assert.equal(shop.finalize('2026-12').success, true);
+});
+
+test('変形労働時間制の月は、暦月ごとに数えるので、前の月のシフト表に予定がなくても確定できる', () => {
+  const shop = november({ settings: { variableHours: true }, now: '2027-01-10 12:00' });
+  shop.shift('2026-12', { '見本 一郎': weekdays('2026-12', FULL) });
+  shop.work('2026-12', ICHIRO, weekdays('2026-12', WORKED));
+  shop.approveMonth(ICHIRO, '2026-12');
+  shop.setStaff(ICHIRO, { name: '見本 一郎' }); // 11 月のシフト表は、前の氏名のまま
+  shop.tax('2026-12', ICHIRO, 5000, 10000);
+  const { slip, issues } = shop.payroll('2026-12');
+  assert.deepEqual([slip.netPay, texts(issues, 'error')], [206806, []]);
   assert.equal(shop.finalize('2026-12').success, true);
 });
 

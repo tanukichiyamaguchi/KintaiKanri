@@ -322,6 +322,21 @@ test('保存: 画面を開いた後に、休憩や備考だけが変わった日
   }
 });
 
+test('保存: 前の版の画面（before を付けずに 1 か月分を送る）からは、画面を開いた後に変わった日があれば保存しない', () => {
+  const shop = createShop();
+  shop.work('2026-12', ICHIRO, { 8: ['10:00', '19:00'] });
+  const month = changed => Array.from({ length: 31 }, (_, i) => ({
+    date: `2026-12-${String(i + 1).padStart(2, '0')}`, clockIn: '', clockOut: '', breakMinutes: 0, remarks: '', ...changed[i + 1],
+  }));
+  const opened = { 8: { clockIn: '10:00', clockOut: '19:00', breakMinutes: 60 } };
+  const today = { clockIn: '10:00', clockOut: '19:00' };
+  assert.deepEqual(save(shop, month({ ...opened, 7: today })).data, { saved: 1 });
+  // 管理者が 8 日を直し、9 日を入れた後に、開いたままの前の画面から保存する
+  adminSave(shop, [{ date: '2026-12-08', clockIn: '10:00', clockOut: '19:30' }, { date: '2026-12-09', clockIn: '10:00', clockOut: '18:00' }]);
+  assert.equal(save(shop, month({ ...opened, 7: today, 4: today })).error, 'アプリが新しくなりました。画面を読み込み直してください');
+  assert.deepEqual([dayOf(shop, 4), dayOf(shop, 8)['退勤'], dayOf(shop, 9)['退勤']], [undefined, '2026-12-08 19:30', '2026-12-09 18:00']);
+});
+
 test('保存: 返事が届かず、もう一度保存しても断られない。ほかの人が直した日は断る', () => {
   const shop = createShop();
   const rows = [

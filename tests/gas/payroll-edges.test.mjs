@@ -89,6 +89,9 @@ test('休憩だけが予定より短い日: 休憩相違が承認されていれ
   const long = ['10:00', '20:00', 30, '', true]; // 残業 60 分と、休憩の 30 分
   assert.equal(unapproved(long, 'approved', 30), '11/4（60分）');
   assert.equal(unapproved(long, 'approved', 30, [['overtime', 'approved', { overtimeMinutes: 90 }]]), '');
+  // 承認の後に、休憩を予定どおりの 60 分か 45 分に直した日は、今の休憩で比べる（残業は 19:30 までの 30 分）
+  assert.equal(unapproved(['10:00', '19:30', 60, '', true], 'approved', 30), '11/4（30分）');
+  assert.equal(unapproved(['10:00', '19:30', 45, '', true], 'approved', 30), '11/4（30分）');
   // 自動の休憩が 60 分から 45 分に変わって、予定（18:50 まで）より 5 分長く働いた計算になる日も同じ。長くいた分だけを知らせる
   const auto = end => about(issuesOf({ shift: { 4: '10:00-18:50' }, work: { 4: ['10:00', end] } }), '残業・シフト外勤務').join();
   assert.equal(auto('18:40'), '');

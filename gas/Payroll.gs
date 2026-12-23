@@ -519,11 +519,12 @@ function judgeWorkDay_(d) {
     r.extra = Math.max(0, beyond - d.overtime);
     r.inPlan = Math.max(0, d.overtime - beyond);
   }
-  // 休憩が予定より短い分には、残業の申請を求めない（自動の休憩なら申請するものがなく、手で入れた休憩なら「休憩相違」で承認する）
+  // 休憩が予定より短い分には、残業の申請を求めない（自動の休憩なら申請するものがなく、手で入れた休憩なら「休憩相違」で承認する）。
+  // 承認した後に休憩を長く直した日は、今の休憩で比べる
   const plannedBreak = d.planned ? minutesBetween_(d.planned.start, d.planned.end) - d.planned.minutes : 0;
   const deviation = approved('break_deviation');
   const agreedBreak = !d.breakIsManual ? d.breakMinutes
-    : (deviation && deviation.actual_break_min !== '' ? Number(deviation.actual_break_min) : plannedBreak);
+    : (deviation && deviation.actual_break_min !== '' ? Math.max(d.breakMinutes, Number(deviation.actual_break_min)) : plannedBreak);
   const overShift = d.planned ? d.workMinutes - d.planned.minutes - Math.max(0, plannedBreak - agreedBreak || 0) : beyond;
   if (overShift > 0 && !approved('overtime') && !approved('extra_work') && !approved('shift_change')) {
     issue('warning', '残業・シフト外勤務の申請が承認されていません（働いた時間なので、手当は計算に入れています）', overShift + '分');
@@ -809,7 +810,8 @@ function calculatePayroll_(src, staff) {
   }
 
   const before = allDays.filter(function (d) { return !d.inMonth && d.employed; });
-  if (before.length && !before[0].shiftExists && (src.previousShiftExists || src.previousAttendance.some(function (r) {
+  // 変形労働時間制は暦月ごとに数えるので、前の月の予定は使わない
+  if (!variableHours && before.length && !before[0].shiftExists && (src.previousShiftExists || src.previousAttendance.some(function (r) {
     return String(r.staff_id) === String(staff.staff_id) && hasAttendance_(r);
   }))) {
     const prev = previousYearMonth_(src.ym).split('-').map(Number);
@@ -1200,17 +1202,18 @@ function payrollMonthIssues_(src) {
     error(attendanceSheetName_(src.year, src.month) + ' に、スタッフIDか日付が正しくない行があります（計算に入っていません。直すか、行を消してください）: '
       + listSome_(lost.map(nameAndDate)));
   }
-  // 前の月の最後の週（1 日が日曜日なら、ない）は、この月の最初の週の残業の判定に使う
+  // 前の月の最後の週（1 日が日曜日なら、ない）は、この月の最初の週の残業の判定に使う。日付がこの月の行は、この月に働いた記録かもしれない
   const weekday = new Date(src.year, src.month - 1, 1).getDay();
   const weekStart = Utilities.formatDate(new Date(src.year, src.month - 1, 1 - weekday), scriptTimeZone_(), 'yyyy-MM-dd');
   const prevYm = previousYearMonth_(src.ym);
-  const lostBefore = !weekday ? [] : src.previousAttendance.filter(function (r) {
+  const lostBefore = src.previousAttendance.filter(function (r) {
     const date = toYmdString_(r.date);
+    if (!weekday && date.slice(0, 7) !== src.ym) return false;
     return hasAttendance_(r) && !isUsable(r, prevYm) && !(date.slice(0, 7) === prevYm && date < weekStart);
   });
   if (lostBefore.length) {
     error(attendanceSheetName_(Number(prevYm.slice(0, 4)), Number(prevYm.slice(5))) + ' に、スタッフIDか日付が正しくない行があります'
-      + '（この月の最初の週の残業の計算に入っていません。直すか、行を消してください）: ' + listSome_(lostBefore.map(nameAndDate)));
+      + '（この月の計算に入っていません。直すか、行を消してください）: ' + listSome_(lostBefore.map(nameAndDate)));
   }
   const historyOfNobody = src.payHistory.filter(function (r) {
     return ids.indexOf(String(r.staff_id)) === -1 && Object.keys(r).some(function (key) { return r[key] !== ''; });
@@ -1446,21 +1449,29 @@ function handleSavePayrollInputs(body) {
       return { staff_id: staff.staff_id, name: textCell_(staff.name), item_name: textCell_(name), amount: yenInput_(x.amount, name), remarks: '' };
     });
 
-    // その人の行を入れ替える（シートに 2 行以上あっても、保存した内容だけが残る）。途中で失敗したら、前の行に戻す
-    const replaceRows = function (sheetName, headers, rows, undo) {
+    // その人の行を入れ替える（シートに 2 行以上あっても、保存した内容だけが残る）。失敗したら、前の行に戻す。
+    // mark: 書いている間だけ置く行（なければ null）。前の内容を消した後で止まったときに、消えたまま確定されないように
+    const replaceRows = function (sheetName, headers, rows, mark, undo) {
       const table = openTable_(sheetName, headers);
+      const isMark = function (r) { return !!mark && r.amount === mark.amount; };
       const before = table.sheet.getDataRange().getValues().filter(function (row, i) { return i > 0 && isMine(rowToObject_(table.headers, row)); });
-      undo(function () {
-        deleteTableRows_(table, isMine);
-        appendRows_(table.sheet, before.map(rowCells_));
-      });
-      deleteTableRows_(table, isMine);
-      appendRows_(table.sheet, rows.map(function (row) { return toTableRow_(table, row); }));
+      const write = function (cells) {
+        if (mark) appendRows_(table.sheet, [toTableRow_(table, mark)]);
+        deleteTableRows_(table, function (r) { return isMine(r) && !isMark(r); });
+        appendRows_(table.sheet, cells);
+        SpreadsheetApp.flush();
+        if (mark) deleteTableRows_(table, isMark);
+      };
+      undo(function () { write(before.map(rowCells_)); });
+      write(rows.map(function (row) { return toTableRow_(table, row); }));
     };
     writeAllOrNothing_(tax ? '税額' : '歩合', function (undo) {
-      if (tax) replaceRows(taxSheetName_(src.year, src.month), TAX_HEADERS, [tax], undo);
+      if (tax) replaceRows(taxSheetName_(src.year, src.month), TAX_HEADERS, [tax], null, undo); // 税額は、行がなければ確定できない
       if (incentives && (incentives.length || src.incentives.some(isMine))) {
-        replaceRows(incentiveSheetName_(src.year, src.month), INCENTIVE_HEADERS, incentives, undo);
+        replaceRows(incentiveSheetName_(src.year, src.month), INCENTIVE_HEADERS, incentives, {
+          staff_id: staff.staff_id, name: textCell_(staff.name), item_name: '保存が途中で止まりました。歩合を入力し直してください',
+          amount: WRITING_MARK + '（' + new Date().toISOString() + '）', // 数字ではないので、残っている間は確定できない
+        }, undo);
       }
     });
     return { success: true };
@@ -1571,7 +1582,9 @@ function planOldPayTerms_(current, values, payFromMonth, updatedBy) {
   const usedIn = function (month) { return payTermsFor_(history.map(function (h) { return h.values; }), old, month); };
 
   return {
-    write: function (undo) {
+    write: function (undoAll) {
+      // 履歴は、後から書いたスタッフの行を元に戻せたときだけ戻す（新しい月給の行が残ったのに履歴を消すと、前の月の給与まで変わるため）
+      const undo = function (fn) { undoAll(function (isUndone) { if (isUndone) fn(); }); };
       if (!history.some(function (h) { return h.month === until; })) {
         const before = usedIn(until);
         const row = { staff_id: current.staff_id, name: textCell_(current.name), until_month: until, updated_at: new Date().toISOString(), updated_by: textCell_(updatedBy) };

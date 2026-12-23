@@ -582,12 +582,31 @@ test('歩合・税額の保存の途中で書き込みに失敗しても、前�
   const others = () => JSON.stringify([rows('歩合_202611', HANAKO), rows('税額_202611', HANAKO)]);
   const before = others();
   const check = (values, label) => {
-    const save = () => shop.admin('payroll/inputs', { year: 2026, month: 11, staffId: ICHIRO, before: inputs, ...values });
-    const { errors } = failEverywhere(shop, save, () => {
+    const save = (from = inputs) => shop.admin('payroll/inputs', { year: 2026, month: 11, staffId: ICHIRO, before: from, ...values });
+    const { errors, runWithFault } = failEverywhere(shop, () => save(), () => {
       assert.equal(others(), before);
       return [JSON.stringify([rows('歩合_202611', ICHIRO), rows('税額_202611', ICHIRO)])];
     });
     assert.ok(errors.includes(`${label}を保存できなかったため、元に戻しました。少し待ってから、もう一度お試しください`), errors.join('\n'));
+    // 失敗が続いて元に戻せなくても、前の内容か新しい内容のどちらかで計算するか、確定できない誤りになる。保存し直せば直る
+    const amounts = () => { const { slip } = shop.payroll('2026-11'); return [slip.grossPay, slip.incomeTax, slip.netPay].join(); };
+    const old = (runWithFault(1, 1), amounts());
+    const saved = (runWithFault(1, 0), amounts());
+    let stopped = 0;
+    for (const times of [5, 6, Infinity]) errors.forEach((_, i) => {
+      const at = `${i + 1} 回目の読み書きから ${times} 回失敗したとき`;
+      runWithFault(i + 1, times);
+      assert.equal(others(), before, at);
+      const now = shop.payroll('2026-11');
+      const isStopped = now.issues.some(x => x.level === 'error' && /保存が途中で止まりました。歩合を入力し直してください|税・住民税が入力されていません/.test(x.message));
+      assert.ok(isStopped || [old, saved].includes(amounts()), at);
+      if (!isStopped) return;
+      stopped++;
+      assert.equal(shop.finalize('2026-11').success, false, at);
+      assert.equal(save(now.inputs).success, true, at);
+      assert.equal(amounts(), saved, at);
+    });
+    assert.ok(stopped > 0);
     shop.gas.evaluate('__restore()');
   };
   check({ incentives: [{ name: '店販', amount: 1000 }, { name: '指名', amount: 2000 }] }, '歩合');

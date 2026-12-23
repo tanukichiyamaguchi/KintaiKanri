@@ -100,6 +100,10 @@ test('希望休と有給をまとめて出す: 残日数を超える分は何も
   assert.equal(shop.review(1, 'approved').success, true);
   assert.match(shop.send([], [1]).error, /承認済みの希望休の日は有給にできません: 2027-02-01/);
   assert.deepEqual(shop.leaves(), paid('2027-02-04'));
+  // その日の有給が前から承認待ちなら（マイページから申請したときなど）、ほかの日を出せるように、そのまま残す
+  shop.paidLeave(ICHIRO, '2027-02-01', 'pending');
+  assert.equal(shop.send([2], [1, 4]).success, true);
+  assert.deepEqual([shop.offDays(), shop.leaves()], [[[1, 'approved', ''], [2, 'pending', '']], paid('2027-02-01', '2027-02-04')]);
 });
 
 test('希望休の提出も、ほかの操作と重なったら保存しないで知らせる', () => {

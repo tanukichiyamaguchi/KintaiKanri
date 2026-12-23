@@ -17,14 +17,17 @@ test('勤怠の一覧: 本人のその月の記録だけを、日付の順に返
   assert.deepEqual(list(ICHIRO, '2026', '11').data, [
     {
       date: '2026-11-04', staffId: ICHIRO, name: '', clockIn: '2026-11-04T01:00:00.000Z', clockOut: '2026-11-04T06:00:00.000Z',
-      breakMinutes: 30, breakMinutesIsManual: true, workMinutes: 270, remarks: '', source: 'punch',
+      breakMinutes: 30, breakMinutesIsManual: true, breakIsUnreadable: false, workMinutes: 270, remarks: '', source: 'punch',
     },
     {
       date: '2026-11-10', staffId: ICHIRO, name: '', clockIn: '2026-11-10T01:00:00.000Z', clockOut: '2026-11-10T10:30:00.000Z',
-      breakMinutes: 60, breakMinutesIsManual: false, workMinutes: 510, remarks: '予約が長引いた', source: 'punch',
+      breakMinutes: 60, breakMinutesIsManual: false, breakIsUnreadable: false, workMinutes: 510, remarks: '予約が長引いた', source: 'punch',
     },
   ]);
   assert.deepEqual(list(HANAKO, '2026', '11').data.map(r => [r.date, r.workMinutes]), [['2026-11-05', 480]]);
+  // 手で入れた休憩が、分数として読めない日（画面では 0 分に見えるので、印を付けて返す）。空欄は 0 分、自動の休憩なら読まない
+  shop.work('2026-12', HANAKO, { 7: ['10:00', '19:00', 'なし', '', true], 8: ['10:00', '19:00', 'なし'], 9: ['10:00', '19:00', '', '', true] });
+  assert.deepEqual(list(HANAKO, '2026', '12').data.map(r => [r.breakMinutes, r.breakIsUnreadable]), [[0, true], [60, false], [0, false]]);
   assert.deepEqual(list(ICHIRO, '2026', '10').data, []); // シートのない月
   for (const [staffId, year, month] of [['', '2026', '11'], [ICHIRO, '', '11'], [ICHIRO, '2026', ''], [ICHIRO, '2026', '13'], [ICHIRO, '2026', '-1']]) {
     const res = list(staffId, year, month);
@@ -288,7 +291,7 @@ test('スタッフの詳細: 登録した内容と、前の給与条件を古い
       { untilMonth: '2026-05', monthlySalary: 240000, transportation: 5000, standardMonthly: '', employmentEnrollment: '' },
       { untilMonth: '2026-08', monthlySalary: 250000, transportation: 5000, standardMonthly: 260000, employmentEnrollment: '未加入' },
     ],
-    hireDate: '2026-09-01', paidLeaveBalance: 3, leaveNeedsRecount: false, status: 'active', birthDate: '1995-04-10',
+    hireDate: '2026-09-01', paidLeaveBalance: 3, paidLeaveBalanceText: '3 日', leaveNeedsRecount: false, status: 'active', birthDate: '1995-04-10',
   });
   assert.deepEqual([detail(HANAKO).data.monthlySalary, detail(HANAKO).data.payHistory], [230000, []]);
   assert.equal(detail('S999999').error, 'スタッフが見つかりません');

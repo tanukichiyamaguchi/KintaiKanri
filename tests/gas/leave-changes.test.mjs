@@ -613,8 +613,10 @@ test('数字ではない有給残日数を、残日数だけ保存しても数�
   const shop = tenDaysShop();
   shop.setStaff(ICHIRO, { paid_leave_balance: '15日' });
   shop.now('2027-07-14 12:00');
-  // 0 日と見間違えないように、画面には数字ではないことが分かる形で返す
-  assert.deepEqual([overview(shop).balance, shop.admin('staff/detail', undefined, { staffId: ICHIRO }).data.paidLeaveBalance], [null, null]);
+  // 0 日と見間違えないように、画面には数字ではないことと、いまの値を返す
+  const { paidLeaveBalance, paidLeaveBalanceText } = shop.admin('staff/detail', undefined, { staffId: ICHIRO }).data;
+  assert.deepEqual([overview(shop).balance, overview(shop).balanceText], [null, '「15日」']);
+  assert.deepEqual([paidLeaveBalance, paidLeaveBalanceText], [null, '「15日」']);
   assert.equal(shop.admin('staff/update', { staffId: ICHIRO, paidLeaveBalance: 15 }).success, true);
   assert.equal(cell(shop), 15);
   // 何日増えたのかは分からないので、増減は 0 日と記録する
@@ -622,6 +624,31 @@ test('数字ではない有給残日数を、残日数だけ保存しても数�
   assert.deepEqual([adjusted['日数'], adjusted['備考']], [0, '管理者が有給残日数を 「15日」 → 15 日に変更']);
   shop.now('2027-07-15 12:00');
   assert.equal(overview(shop).balance, 26);
+});
+
+test('数字ではない有給残日数を、2 人の管理者が同時に直したら、後の保存は断る', () => {
+  const shop = tenDaysShop();
+  shop.setStaff(ICHIRO, { paid_leave_balance: '15日' });
+  const fix = paidLeaveBalance => shop.admin('staff/update', { staffId: ICHIRO, paidLeaveBalance, paidLeaveBalanceBefore: null });
+  assert.equal(fix(15).success, true);
+  assert.match(fix(13).error, /有給残日数が、画面を開いた後に付与や承認で変わっています（現在 15 日）/);
+  assert.equal(cell(shop), 15);
+});
+
+test('有給残日数が数字ではない間、スタッフの申請は「日数が足りない」とせずに断る。希望休だけなら送信できる', () => {
+  const shop = tenDaysShop();
+  shop.setStaff(ICHIRO, { paid_leave_balance: '15日' });
+  assert.equal(request(shop, '2026-12-25').error, '有給の日数を確かめているところのため、いまは有給を申請できません。管理者に相談してください。');
+  const send = paidLeaveDates => shop.staff('shift-requests/submit', {
+    staffId: ICHIRO, targetYearMonth: '2027-03', remarks: '', offDays: [{ date: '2027-03-01', status: 'pending' }], paidLeaveDates,
+  });
+  assert.equal(send(['2027-03-02']).error,
+    '有給の日数を確かめているところのため、いまは有給を申請できません（有給の日を外せば、希望休は送信できます）。管理者に相談してください。');
+  assert.equal(send([]).success, true);
+  // 数字なら、足りないと知らせる（日数は見せない）
+  shop.setStaff(ICHIRO, { paid_leave_balance: 0 });
+  assert.equal(request(shop, '2026-12-25').error, '有給の日数が足りないため申請できません。管理者に相談してください。');
+  assert.equal(send(['2027-03-02']).error, '有給の日数が足りないため、選んだ日をすべては申請できません。管理者に相談してください。');
 });
 
 // ---- ホームとメニュー ----
@@ -653,6 +680,11 @@ test('ホーム: 有給の数え直しが必要な人数を返し、今日の勤
   shop.setStaff(ICHIRO, { hire_date: '2026-01-14' });
   shop.gas.evaluate('menuProcessPaidLeaveGrants()');
   assert.equal(texts[1], '新しく付与・消滅する分はありませんでした（反映済みです）。');
+  // 入社日のない人は数え直せないので、残日数を入れ直してもらう
+  shop.setStaff(ICHIRO, { hire_date: '', paid_leave_balance: '15日' });
+  shop.gas.evaluate('menuProcessPaidLeaveGrants()');
+  assert.match(texts[2], /自動の付与を止めています: 試験 一郎\n.*入社日が未登録の人は、有給休暇残日数を入れ直してください/);
+  shop.setStaff(ICHIRO, { hire_date: '2026-01-14', paid_leave_balance: 10 });
 
   // 数えられなかったときは、0 人とせずに null（ほかの件数は出す）
   shop.gas.evaluate(`readPaidLeaveGrantRows_ = function () { throw new Error('読めません'); }`);
@@ -677,55 +709,66 @@ function checkEveryFailure(shop, run, ids = [ICHIRO]) {
   return failEverywhere(shop, run, () => recordsOf(shop, ids));
 }
 
+const RESTORED = 'を保存できなかったため、元に戻しました。少し待ってから、もう一度お試しください';
+const notRestored = label => `${label}を保存する途中でエラーになり、元に戻せませんでした。画面を読み込み直して、${label}が正しいか確かめてください`;
+
 /**
- * どこかから失敗が続いて、元に戻せなかったとき。1 人ずつ「変わる前」か「変わった後」にそろっているか、残日数が印になっていて、
- * 管理者の画面に数え直しの案内が出ること。checkEveryFailure の後に呼ぶ。戻り値: 印になっていた回数
+ * 残日数が変わる処理（run）の途中の、どこで失敗しても（checkEveryFailure）、また、どこかから失敗が続いて元に戻せなくても、
+ * 1 人ずつ「変わる前」か「変わった後」にそろっているか、残日数が印になっていて、管理者の画面に数え直しの案内が出ること。
+ *  label: 元に戻せなかったときの文に出る名前（null なら、文を返さない自動の処理）
  */
-function checkLongFailure(shop, run, { errors, runWithFault }, ids = [ICHIRO]) {
+function checkBalanceFailures(shop, run, { ids = [ICHIRO], label = '有給の記録' } = {}) {
+  const { errors, runWithFault } = checkEveryFailure(shop, run, ids);
   runWithFault(1, 0);
   const after = recordsOf(shop, ids);
+  const texts = [];
   let marked = 0;
-  // 6 回: 残日数を戻すのに 4 回（やり直しを使い切る）、ほかの記録を戻すのに 1 回失敗して、その後は書ける
-  for (const times of [6, Infinity]) errors.forEach((_, i) => {
-    runWithFault(i + 1, times);
+  // 5 回・6 回: 元に戻すときのやり直しを使い切ったところで、また書けるようになる
+  for (const times of [5, 6, Infinity]) errors.forEach((_, i) => {
+    const at = `${i + 1} 回目の読み書きから ${times} 回失敗したとき`;
+    texts.push(runWithFault(i + 1, times).res?.error);
     const stopped = ids.filter(id => /^書き込みの途中（もとは \d+ 日）$/.test(cell(shop, id)));
     marked += stopped.length;
-    assert.equal(shop.admin('dashboard/summary').data.counts.paidLeaveRecount, stopped.length);
+    assert.equal(shop.admin('dashboard/summary').data.counts.paidLeaveRecount, stopped.length, at);
     // 印のない人は、次の回で正しくなる。印のある人は、数え直すまで何も書かない
     const states = recordsOf(shop, ids);
     run();
-    recordsOf(shop, ids).forEach((now, n) => assert.equal(now, stopped.includes(ids[n]) ? states[n] : after[n], `${i + 1} 回目の読み書きから失敗が続いたとき`));
+    recordsOf(shop, ids).forEach((now, n) => assert.equal(now, stopped.includes(ids[n]) ? states[n] : after[n], at));
   });
-  return marked;
+  assert.ok(marked > 0);
+  if (label) assert.ok(texts.slice(-errors.length).includes(notRestored(label)), texts.join('\n')); // 失敗が続いているときも、この文を返す
+  return { errors, runWithFault };
 }
 
 test('有給の承認・却下・取り消し・登録の途中で書き込みに失敗しても、記録と残日数が食い違わない', () => {
-  const change = (shop, leaveDate, status, reason) => {
+  const change = (shop, leaveDate, status, { reason, check = checkBalanceFailures } = {}) => {
     const id = requestId(shop, leaveDate);
-    return checkEveryFailure(shop, () => shop.admin('paid-leave/update', { requestId: id, status, reason }));
+    return check(shop, () => shop.admin('paid-leave/update', { requestId: id, status, reason }));
   };
   const pending = () => { const shop = tenDaysShop(); request(shop, '2026-12-25'); return shop; };
   const { errors, runWithFault } = change(pending(), '2026-12-25', 'approved');
-  // 残日数の印・有給の記録・残日数・シートへの反映（flush）の、どこで失敗しても元に戻して知らせる
-  const RESTORED = '有給の記録を保存できなかったため、元に戻しました。少し待ってから、もう一度お試しください';
-  assert.equal(errors.filter(e => e === RESTORED).length, 4, errors.join('\n'));
+  // 残日数の印・有給の記録・シートへの反映（flush）の、どこで失敗しても元に戻して知らせる
+  assert.equal(errors.filter(e => e === '有給の記録' + RESTORED).length, 3, errors.join('\n'));
   // 元に戻すときの失敗は、3 回までやり直す。それでも元に戻せなかったときは、そう知らせる
   const errorsOf = times => errors.map((_, i) => runWithFault(i + 1, times).res.error);
-  assert.equal(errorsOf(4).filter(e => e === RESTORED).length, 4);
-  const failed = errorsOf(5);
-  assert.ok(failed.includes('有給の記録を保存する途中でエラーになり、元に戻せませんでした。画面を読み込み直して、有給の記録が正しいか確かめてください'), failed.join('\n'));
+  assert.equal(errorsOf(4).filter(e => e === '有給の記録' + RESTORED).length, 3);
+  assert.ok(errorsOf(5).includes(notRestored('有給の記録')));
 
-  change(pending(), '2026-12-25', 'rejected', '人が足りない');
+  // 残日数が変わらない審査
+  change(pending(), '2026-12-25', 'rejected', { reason: '人が足りない', check: checkEveryFailure });
   // 理由だけを直すとき。元の理由「1/2」は、日付に変わらずに戻る
   const rejected = pending();
   update(rejected, '2026-12-25', 'rejected', { reason: '1/2' });
-  change(rejected, '2026-12-25', 'rejected', '人が足りない');
+  change(rejected, '2026-12-25', 'rejected', { reason: '人が足りない', check: checkEveryFailure });
+
   const cancelling = tenDaysShop();
   register(cancelling, '2026-12-25');
-  change(cancelling, '2026-12-25', 'rejected', '管理者が取り消し');
-  for (const registering of [tenDaysShop(), pending()]) checkEveryFailure(registering, () => register(registering, '2026-12-25'));
-  // 時効の後の承認（「失効」の日数を直す）
+  change(cancelling, '2026-12-25', 'rejected', { reason: '管理者が取り消し' });
+  for (const registering of [tenDaysShop(), pending()]) checkBalanceFailures(registering, () => register(registering, '2026-12-25'));
+  // 時効の後の承認・登録（残日数ではなく、「失効」の日数を直す）
   change(lapsedShop({ before: shop => request(shop, SEPT_28) }), SEPT_28, 'approved');
+  const registering = lapsedShop();
+  checkBalanceFailures(registering, () => register(registering, SEPT_28));
 });
 
 test('希望休の画面からの送信の途中で書き込みに失敗しても、希望休と有給の片方だけが変わらない', () => {
@@ -752,37 +795,47 @@ test('有給の自動の処理の途中で書き込みに失敗しても、記�
   assert.equal(overview(syncing, HANAKO).balance, 12);
   syncing.shift('2026-12', { [NAME]: { 25: '有給' }, [HANAKO_NAME]: {} });
   const sync = () => syncing.gas.call('ensureShiftPaidLeaveSynced_', true);
-  const syncFailures = checkEveryFailure(syncing, sync, [ICHIRO, HANAKO]);
+  const both = { ids: [ICHIRO, HANAKO], label: null };
+  checkBalanceFailures(syncing, sync, both).runWithFault(1, 0);
   assert.deepEqual([cell(syncing), cell(syncing, HANAKO)], [9, 13]);
-  assert.ok(checkLongFailure(syncing, sync, syncFailures, [ICHIRO, HANAKO]) > 0);
+  // 時効の後に、その前の日がシフト表で「有給」になったとき（「失効」の日数を直す）
+  const lapsed = lapsedShop();
+  lapsed.shift('2026-09', { [NAME]: { 28: '有給' } });
+  checkBalanceFailures(lapsed, () => lapsed.gas.call('ensureShiftPaidLeaveSynced_', true), { label: null }).runWithFault(1, 0);
+  assert.deepEqual([cell(lapsed), lapseRow(lapsed)['日数']], [23, -4]);
 
   // 付与と時効（2028-07-14 に、1 回目の 10 日が消えて、12 日が付く）
   const granting = tenDaysShop({ hanako: true });
   granting.now('2027-07-14 09:00');
   assert.equal(overview(granting).balance, 21);
   granting.now('2028-07-14 09:00');
-  const grant = () => granting.gas.call('ensurePaidLeaveGrantsCurrent_');
-  const grantFailures = checkEveryFailure(granting, grant, [ICHIRO, HANAKO]);
+  checkBalanceFailures(granting, () => granting.gas.call('ensurePaidLeaveGrantsCurrent_'), both).runWithFault(1, 0);
   assert.deepEqual([cell(granting), cell(granting, HANAKO)], [23, 26]);
-  assert.ok(checkLongFailure(granting, grant, grantFailures, [ICHIRO, HANAKO]) > 0);
 });
 
 test('スタッフの保存・希望休の画面からの有給も、途中で書き込みに失敗したら元に戻す', () => {
   // 月給と残日数を一緒に変える。先に登録した「2027 年 4 月分から」の変更より前の分も、一緒に書き直す
   const raising = tenDaysShop();
   assert.equal(raising.admin('staff/update', { staffId: ICHIRO, monthlySalary: 300000, payFromMonth: '2027-04' }).success, true);
-  const { errors } = checkEveryFailure(raising, () => raising.admin('staff/update', {
-    staffId: ICHIRO, name: '試験 太郎', monthlySalary: 280000, payFromMonth: '2027-01', paidLeaveBalance: 7, paidLeaveBalanceBefore: 10,
-  }));
-  assert.ok(errors.includes('スタッフの情報を保存できなかったため、元に戻しました。少し待ってから、もう一度お試しください'), errors.join('\n'));
+  const raise = more => raising.admin('staff/update', { staffId: ICHIRO, name: '試験 太郎', monthlySalary: 280000, payFromMonth: '2027-01', ...more });
+  const { errors, runWithFault } = checkEveryFailure(raising, () => raise({ paidLeaveBalance: 7, paidLeaveBalanceBefore: 10 }));
+  assert.ok(errors.includes('スタッフの情報' + RESTORED), errors.join('\n'));
   assert.deepEqual(raising.gas.rows('給与条件の履歴').map(r => [r['この月分まで'], r['月給']]), [['2027-03-01 00:00', 280000], ['2026-12-01 00:00', 260000]]);
+  // 失敗が続いて元に戻せなくても、変える前の月（2026 年 12 月分まで）の月給は変わらない
+  const salaryOf = ym => raising.gas.evaluate(`payTermsFor_(readTable_(SHEETS.PAY_HISTORY, PAY_HISTORY_HEADERS), readSheetRows_(SHEETS.STAFF_MASTER)[0], '${ym}').monthlySalary`);
+  for (const times of [4, 5, 6, Infinity]) errors.forEach((_, i) => {
+    runWithFault(i + 1, times);
+    assert.deepEqual([salaryOf('2026-11'), salaryOf('2026-12')], [260000, 260000], `${i + 1} 回目の読み書きから ${times} 回失敗したとき`);
+  });
 
+  // 残日数の手直しと、入社日からの数え直し
+  const label = 'スタッフの情報';
   const adjusting = tenDaysShop();
-  checkEveryFailure(adjusting, () => adjusting.admin('staff/update', { staffId: ICHIRO, paidLeaveBalance: 7, paidLeaveBalanceBefore: 10 }));
+  checkBalanceFailures(adjusting, () => adjusting.admin('staff/update', { staffId: ICHIRO, paidLeaveBalance: 7, paidLeaveBalanceBefore: 10 }), { label });
   const recounting = tenDaysShop();
-  checkEveryFailure(recounting, () => recounting.admin('staff/update', {
+  checkBalanceFailures(recounting, () => recounting.admin('staff/update', {
     staffId: ICHIRO, hireDate: '2025-04-01', leaveCheckedFor: '2025-04-01', paidLeaveBalance: 18, paidLeaveBalanceBefore: 10,
-  }));
+  }), { label });
   // 1/6 を取り下げて、1/7 を申請する
   const choosing = tenDaysShop();
   request(choosing, '2027-01-06');

@@ -251,6 +251,11 @@ test('出勤簿シート: また入社した人の前に勤めていた月は、
   assert.equal(shop.admin('paid-leave/update', { requestId: leave.id, status: 'rejected' }).success, true);
   wait();
   assert.deepEqual(shop.gas.values(LOG), before);
+  // 前の月の勤怠を直したときも、直した月の出勤簿だけを作り直す
+  shop.work('2026-10', ICHIRO, { 30: ['10:00', '19:00'] });
+  assert.equal(save(shop, { date: '2026-10-29', clockIn: '10:00', clockOut: '19:00' }).success, true);
+  wait();
+  assert.deepEqual([shop.gas.hasSheet(LOG.replace('202611', '202610')), shop.gas.values(LOG)], [true, before]);
   assert.equal(save(shop, { date: '2026-11-05', clockIn: '10:00', clockOut: '20:00' }).success, true);
   wait();
   assert.notDeepEqual(shop.gas.values(LOG), before);

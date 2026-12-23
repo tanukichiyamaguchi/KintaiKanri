@@ -1550,6 +1550,7 @@ function handleGetAttendance(params) {
     success: true,
     data: rows.map(function (r) {
       const entry = attendanceEntryFromRow_(r);
+      const facts = attendanceFacts_(r);
       return {
         date: formatDateOnly_(r.date),
         staffId: r.staff_id,
@@ -1558,7 +1559,8 @@ function handleGetAttendance(params) {
         clockOut: toIsoString_(r.clock_out),
         breakMinutes: entry.breakMinutes,
         breakMinutesIsManual: entry.breakMinutesIsManual,
-        workMinutes: attendanceFacts_(r).workMinutes,
+        breakIsUnreadable: entry.breakMinutesIsManual && isNaN(facts.sheetBreak), // 「なし」のような文字（画面では 0 分に見える）
+        workMinutes: facts.workMinutes,
         remarks: entry.remarks,
         source: r.source || 'punch',
       };
@@ -1749,6 +1751,7 @@ function handleGetStaffDetail(params) {
         })
         .sort(function (a, b) { return a.untilMonth < b.untilMonth ? -1 : 1; }),
       paidLeaveBalance: paidLeaveBalanceFromCell_(staff.paid_leave_balance), // 数として読めなければ null
+      paidLeaveBalanceText: paidLeaveBalanceLabel_(staff.paid_leave_balance),
       // 有給の付与の記録が入社日と合っていない（スプレッドシートで入社日を直接書き換えたとき）か、残日数が読めない
       leaveNeedsRecount: paidLeaveNeedsRecount_(staff, readPaidLeaveGrantRows_().rows),
     }),
@@ -1942,7 +1945,7 @@ function updateStaffCore_(body, session) {
   const balance = paidLeaveBalanceFromCell_(current.paid_leave_balance); // 数として読めなければ null（保存した値で書き直す）
   const isGiven = function (value) { return value !== undefined && value !== null && value !== ''; };
   const nextBalance = isGiven(body.paidLeaveBalance) ? Number(body.paidLeaveBalance) : balance;
-  if (isGiven(body.paidLeaveBalance) && isGiven(body.paidLeaveBalanceBefore) && Number(body.paidLeaveBalanceBefore) !== balance) {
+  if (isGiven(body.paidLeaveBalance) && body.paidLeaveBalanceBefore !== undefined && paidLeaveBalanceFromCell_(body.paidLeaveBalanceBefore) !== balance) {
     return {
       success: false,
       error: '有給残日数が、画面を開いた後に付与や承認で変わっています（現在 ' + paidLeaveBalanceLabel_(current.paid_leave_balance) + '）。画面を開き直してから、もう一度変更してください',
@@ -1964,16 +1967,16 @@ function updateStaffCore_(body, session) {
   if (recounts && nextBalance === null) return { success: false, error: '有給残日数が数字になっていません。残日数を入力してから、もう一度保存してください' };
   // 入社日より前の有給（前に勤めていたときの分）がある人は、残日数が同じでも記録を始め直す（数えていないことが分かるように）
   const restarts = recounts && (body.leaveCheckedFor === hireDate || leaveDates.some(function (d) { return d < hireDate; }));
-  if (nextBalance !== balance) values.paid_leave_balance = leaveBalanceInput_(nextBalance, recount && recount.balance);
+  if (nextBalance !== balance) leaveBalanceInput_(nextBalance, recount && recount.balance);
 
   const oldTerms = planOldPayTerms_(current, values, body.payFromMonth, session.name);
   if (oldTerms.error) return { success: false, error: oldTerms.error };
 
-  // スタッフの行・給与条件の履歴・有給の記録は、そろって書けたときだけ残す
-  writeAllOrNothing_('スタッフの情報', function (undo) {
+  // 給与条件の履歴・スタッフの行・有給の記録は、そろって書けたときだけ残す
+  const row = { rowIndex: index + 2, raw: rows[index + 1] };
+  const write = function (undo) {
     if (oldTerms.write) oldTerms.write(undo);
-    undo(function () { restoreCells_(table, index + 2, rows[index + 1], Object.keys(values)); });
-    setRowValuesByColumnNames_(table.sheet, index + 2, table.headers, rows[index + 1], accountCells_(values));
+    updateRowWithUndo_(table, row, accountCells_(values), undo);
     if (restarts) {
       startPaidLeave_(ledger, Object.assign({}, current, values), hireDate, recount, nextBalance, today, undo);
     } else if (nextBalance !== balance) {
@@ -1989,7 +1992,9 @@ function updateStaffCore_(body, session) {
         remarks: '管理者が有給残日数を ' + paidLeaveBalanceLabel_(current.paid_leave_balance) + ' → ' + nextBalance + ' 日に変更',
       }], undo);
     }
-  });
+  };
+  if (restarts || nextBalance !== balance) writePaidLeaveBalance_('スタッフの情報', table, row, nextBalance, write);
+  else writeAllOrNothing_('スタッフの情報', write);
   // 入社日・在籍状況が変わったら、有給の付与予定が変わるので、今日の処理をやり直す
   const changed = function (key) { return values[key] !== undefined && values[key] !== current[key]; };
   if (changed('status') || (values.hire_date !== undefined && values.hire_date !== toYmdString_(current.hire_date))) {
@@ -2020,12 +2025,18 @@ function withDataLock_(fn) {
     return { success: false, error: 'ほかの操作と重なりました。少し待ってからもう一度お試しください' };
   }
   const queue = LOG_DIRTY_QUEUE_ = [];
+  let failed = false;
   try {
     return fn();
+  } catch (e) {
+    failed = true;
+    throw e;
   } finally {
     LOG_DIRTY_QUEUE_ = null;
     try {
       releaseDataLock_(lock);
+    } catch (e) {
+      if (!failed) throw e; // 先に起きたエラーの文（元に戻せたかどうか）を、上書きしない
     } finally {
       // 出勤簿シートの作り直しは時間がかかることがあるので、ほかの人の打刻を待たせないよう、ロックを外した後に行う。
       // 途中で失敗したときも、それまでに書いた分は反映する
@@ -2119,35 +2130,71 @@ function readPaidLeaveStaff_(staffId) {
     : { sheet: sheet, headers: headers, rowIndex: index + 1, raw: values[index], staff: staffRows[index] };
 }
 
-/** 有給の記録・付与の記録・残日数を、まとめて書く（記録だけ、または残日数だけが変わって、日数が合わなくならないように）。 */
+/** 有給の記録・付与の記録を、まとめて書く（残日数が変わらないとき）。 */
 function writePaidLeave_(write) {
   writeAllOrNothing_('有給の記録', write);
 }
 
 /**
- * 残日数を、ほかの記録（writeRecords(undo) で書く）とまとめて書き換える。member: readPaidLeaveStaff_ の結果。
- * 書いている間は、残日数を数字ではない印にしておく。途中で止まって元に戻せなくても印が残り、自動の付与・時効が止まって、
- * 管理者の画面に数え直しの案内が出る（自動の処理の途中で片方だけが変わって、だれも気づかない、ということがないように）。
+ * 1 人の有給残日数を、ほかの記録（writeRecords(undo) で書く）と合わせて書き換える。
+ * はじめに、残日数を数字ではない印にする。残日数を書くのは、ほかの記録がすべてシートに入ったと確かめた後。
+ * 途中で止まって元に戻せなくても印が残り、自動の付与・時効が止まって、管理者の画面に数え直しの案内が出る
+ *（記録と残日数の片方だけが変わって、だれも気づかない、ということがないように）。
+ *  label: エラーの文に出す、書くものの名前   table, row: スタッフマスターと、その人の行（{ rowIndex, raw: 今の値 }）
  */
-function writePaidLeaveBalance_(member, balance, writeRecords) {
-  const before = member.staff.paid_leave_balance;
-  if (balance === paidLeaveBalanceFromCell_(before)) {
-    writePaidLeave_(writeRecords);
-    return;
-  }
-  writePaidLeave_(function (undo) {
-    updateRowWithUndo_(member, member, { paid_leave_balance: '書き込みの途中（もとは ' + paidLeaveBalanceLabel_(before) + '）' }, function (restore) {
-      undo(function (isUndone) { if (isUndone) restore(); }); // ほかの記録を元に戻せなかったときは、印を残す
+function writePaidLeaveBalance_(label, table, row, balance, writeRecords) {
+  const before = row.raw[findHeaderIndex_(table.headers, 'paid_leave_balance')];
+  const mark = { paid_leave_balance: isWritingMark_(before) ? before : WRITING_MARK + '（もとは ' + paidLeaveBalanceLabel_(before) + '）' };
+  writeAllOrNothing_(label, function (undo) {
+    updateRowWithUndo_(table, row, mark, function (restore) {
+      // ほかの記録を元に戻せなかったときは、印のままにする
+      undo(function (isUndone) {
+        if (isUndone) restore();
+        else setRowValuesByColumnNames_(table.sheet, row.rowIndex, table.headers, row.raw, mark);
+      });
     });
     writeRecords(undo);
-    updateRowWithUndo_(member, member, { paid_leave_balance: balance }, undo);
   });
+  const error = tryUntilDone_({ left: WRITE_RETRIES }, function () {
+    setRowValuesByColumnNames_(table.sheet, row.rowIndex, table.headers, row.raw, { paid_leave_balance: balance });
+    SpreadsheetApp.flush();
+  });
+  if (error) throw new Error(notUndoneError_(label));
+}
+
+// 書いている途中であることを示す、数字の代わりの値（途中で止まると残る）
+const WRITING_MARK = '書き込みの途中';
+
+function isWritingMark_(value) {
+  return String(value).indexOf(WRITING_MARK) === 0;
+}
+
+// Google 側の失敗は続くことがあるので、1 秒待って、この回数までやり直す
+const WRITE_RETRIES = 3;
+
+/** fn() を、できるまで行う（retries.left 回までやり直す）。できたら null、できなければ最後のエラーを返す。 */
+function tryUntilDone_(retries, fn) {
+  for (;;) {
+    try {
+      fn();
+      return null;
+    } catch (e) {
+      Logger.log('tryUntilDone_: ' + (e && e.message ? e.message : e));
+      if (retries.left <= 0) return e;
+      retries.left--;
+      Utilities.sleep(1000);
+    }
+  }
+}
+
+function notUndoneError_(label) {
+  return label + 'を保存する途中でエラーになり、元に戻せませんでした。画面を読み込み直して、' + label + 'が正しいか確かめてください';
 }
 
 /**
  * いくつかのシートに、まとめて書く。どれかを書けなかったときは、先に書いた分を元に戻してからエラーにする。
  * write(undo) の中では、1 つ書く前に毎回、undo(元に戻す処理) を呼ぶ。label: エラーの文に出す、書くものの名前
- * 元に戻す処理は、後に書いた分から順に行う（引数: ここまで、すべて元に戻せたか）。
+ * 元に戻す処理は、後に書いた分から順に、1 つずつシートに入ったことを確かめながら行う（引数: ここまで、すべて元に戻せたか）。
  */
 function writeAllOrNothing_(label, write) {
   const undos = [];
@@ -2156,27 +2203,18 @@ function writeAllOrNothing_(label, write) {
     SpreadsheetApp.flush(); // 書いた内容のエラーは、シートに反映するときに出ることもある
   } catch (e) {
     Logger.log('writeAllOrNothing_ failed: ' + (e && e.message ? e.message : e));
-    undos.push(function () { SpreadsheetApp.flush(); });
     let isUndone = true;
-    let retries = 3; // Google 側の失敗は続くことがあるので、少し待ってやり直す（すべてを合わせて 3 回まで）
-    const undoOne = function (fn) {
-      try {
+    const retries = { left: WRITE_RETRIES }; // すべてを合わせた回数
+    undos.forEach(function (fn) {
+      const error = tryUntilDone_(retries, function () {
         fn(isUndone);
-      } catch (e2) {
-        Logger.log('writeAllOrNothing_: undo failed: ' + (e2 && e2.message ? e2.message : e2));
-        if (!retries) {
-          isUndone = false;
-          return;
-        }
-        retries--;
-        Utilities.sleep(1000);
-        undoOne(fn);
-      }
-    };
-    undos.forEach(undoOne);
+        SpreadsheetApp.flush();
+      });
+      if (error) isUndone = false;
+    });
     throw new Error(isUndone
       ? label + 'を保存できなかったため、元に戻しました。少し待ってから、もう一度お試しください'
-      : label + 'を保存する途中でエラーになり、元に戻せませんでした。画面を読み込み直して、' + label + 'が正しいか確かめてください');
+      : notUndoneError_(label));
   }
 }
 
@@ -2243,6 +2281,15 @@ function paidLeaveAvailability_(staff, rows) {
   const balance = safeNumber_(staff.paid_leave_balance, 0);
   const pending = rows.filter(function (r) { return r.staffId === String(staff.staff_id) && r.status === 'pending'; }).length;
   return { balance: balance, pending: pending, available: balance - pending };
+}
+
+/**
+ * 有給を申請できないときの、スタッフへの知らせ（日数は見せない。管理者の指示）。
+ * 残日数が数として読めない間は、足りないのかどうか分からないので、shortText ではなく、そう知らせる。
+ */
+function paidLeaveShortError_(staff, shortText, hint) {
+  return (paidLeaveBalanceFromCell_(staff.paid_leave_balance) !== null ? shortText
+    : '有給の日数を確かめているところのため、いまは有給を申請できません' + (hint || '')) + '。管理者に相談してください。';
 }
 
 function handleGetPaidLeaveBalance(params) {
@@ -2330,13 +2377,8 @@ function handlePaidLeaveRequest(body) {
     }
     const problem = paidLeaveDayProblem_(staff, leaveDate, true);
     if (problem) return { success: false, error: problem };
-    const av = paidLeaveAvailability_(staff, ctx.rows);
-    if (av.available < 1) {
-      return {
-        success: false,
-        // スタッフには有給の日数を見せない（管理者の指示）
-        error: '有給の日数が足りないため申請できません。管理者に相談してください。',
-      };
+    if (paidLeaveAvailability_(staff, ctx.rows).available < 1) {
+      return { success: false, error: paidLeaveShortError_(staff, '有給の日数が足りないため申請できません') };
     }
     const requestId = appendPaidLeaveRow_(ctx, staff, leaveDate, new Date().toISOString());
     markAttendanceLogDirty_(staffId, leaveDate.slice(0, 7));
@@ -2383,11 +2425,7 @@ function planPaidLeaveSync_(staff, targetYearMonth, requestedDates) {
   }).length;
   const limit = balance - pendingOther;
   if (pendingInMonthAfter > Math.max(limit, pendingInMonthNow)) {
-    return {
-      ok: false,
-      // スタッフには有給の日数を見せない（管理者の指示）
-      error: '有給の日数が足りないため、選んだ日をすべては申請できません。管理者に相談してください。',
-    };
+    return { ok: false, error: paidLeaveShortError_(staff, '有給の日数が足りないため、選んだ日をすべては申請できません', '（有給の日を外せば、希望休は送信できます）') };
   }
   return { ok: true, ctx: ctx, desired: desired, toAppend: toAppend, toDelete: toDelete };
 }
@@ -3015,24 +3053,20 @@ function planPaidLeaveDay_(ctx, staff, ymd, change) {
 
 /** planPaidLeaveDay_ の計画を、有給の記録（writeLeave(undo) で書く）とまとめて書く。member: readPaidLeaveStaff_ の結果。 */
 function savePaidLeaveDay_(member, plan, writeLeave) {
-  if (!plan.lapse) {
-    writePaidLeaveBalance_(member, plan.balance, writeLeave);
-    return;
-  }
-  const row = plan.lapse.row;
-  const remarkOf = function (days) { return paidLeaveLapseRemark_(plan.lapse.grantDate, -days); };
-  const days = row.days - plan.change;
-  const next = {
-    days: days,
+  const row = plan.lapse && plan.lapse.row;
+  const next = {};
+  if (row) {
+    const remarkOf = function (days) { return paidLeaveLapseRemark_(plan.lapse.grantDate, -days); };
+    next.days = row.days - plan.change;
     // 前に直したときの経過は残す
-    remarks: remarkOf(days) + row.remarks.replace(remarkOf(row.days), '')
-      + '（' + plan.date + ' の有給を' + (plan.change < 0 ? '後から承認した' : '取り消した') + 'ため、' + todayYmd_() + ' に ' + (-row.days) + ' 日から直した）',
-  };
-  writePaidLeave_(function (undo) {
+    next.remarks = remarkOf(next.days) + row.remarks.replace(remarkOf(row.days), '')
+      + '（' + plan.date + ' の有給を' + (plan.change < 0 ? '後から承認した' : '取り消した') + 'ため、' + todayYmd_() + ' に ' + (-row.days) + ' 日から直した）';
+  }
+  writePaidLeaveBalance_('有給の記録', member, member, plan.balance, function (undo) {
     writeLeave(undo);
-    updateRowWithUndo_(plan.ledger, row, next, undo);
+    if (row) updateRowWithUndo_(plan.ledger, row, next, undo);
   });
-  Object.assign(row, next); // 続けてほかの日を直すときのため
+  if (row) Object.assign(row, next); // 続けてほかの日を直すときのため
 }
 
 /**
@@ -3058,7 +3092,7 @@ function processPaidLeaveGrants_(todayYmd) {
       const member = readPaidLeaveStaff_(sid);
       const plan = planPaidLeaveGrantsForStaff_(member.staff, mine, today, leaveDates);
       if (!plan.entries.length) return;
-      writePaidLeaveBalance_(member, plan.balance, function (undo) { appendPaidLeaveGrantEntries_(ledgerCtx, plan.entries, undo); });
+      writePaidLeaveBalance_('有給の記録', member, member, plan.balance, function (undo) { appendPaidLeaveGrantEntries_(ledgerCtx, plan.entries, undo); });
       changes.push({ staffId: sid, name: s.name || '', entries: plan.entries });
     } catch (e) {
       error = e;
@@ -3371,6 +3405,7 @@ function handleGetPaidLeaveOverview() {
       name: s.name || '',
       hireDate: toYmdString_(s.hire_date),
       balance: balance,
+      balanceText: paidLeaveBalanceLabel_(s.paid_leave_balance),
       pending: pending,
       available: (balance || 0) - pending,
       nextGrant: nextPaidLeaveGrant_(s, mine, today),
@@ -3750,7 +3785,7 @@ function menuProcessPaidLeaveGrants() {
       (lines.length ? lines.join('\n') + '\n\n「有給付与履歴」シートに記録しました。'
         : '新しく付与・消滅する分はありませんでした' + (stopped.length ? '。' : '（反映済みです）。'))
         + (stopped.length ? '\n\n次の人は、入社日と有給の記録が合わないか、有給残日数が数字になっていないため、自動の付与を止めています: '
-          + stopped.join('、') + '\nアプリの「スタッフ」の画面でこの人を編集して保存すると、入社日から有給を数え直します。' : ''),
+          + stopped.join('、') + '\nアプリの「スタッフ」の画面でこの人を編集して保存すると、入社日から有給を数え直します（入社日が未登録の人は、有給休暇残日数を入れ直してください）。' : ''),
       ui.ButtonSet.OK);
   } catch (e) {
     ui.alert('反映に失敗しました', String(e && e.message ? e.message : e), ui.ButtonSet.OK);
@@ -3906,6 +3941,8 @@ function saveAttendanceCore_(body, session) {
     if (before && (!isSameWork_(before, shown) || before.remarks !== shown.remarks)) {
       return { success: false, error: shortDate_(date) + ' の勤怠が、画面を開いた後に変わっています。画面を読み込み直してから、もう一度入力してください' };
     }
+    // 前の版の画面は、before を付けずに 1 か月分を送る。画面を開いた後に管理者が直した日まで、古い内容に戻してしまうので断る
+    if (!before && current && body.rows.length >= 28) return { success: false, error: 'アプリが新しくなりました。画面を読み込み直してください' };
     const error = attendanceInputError_(next, date);
     if (error) return { success: false, error: shortDate_(date) + ': ' + error };
 
@@ -5198,7 +5235,7 @@ const ATTENDANCE_LOG_TRIGGER_BUDGET_MS = 4 * 60 * 1000;
  * 書き込みを確定させてから記録するので、トリガーが古いデータで作り直すことはない。
  * 記録やトリガー設置に失敗した場合は、その場で同期で作り直す（従来どおりの動作）。
  * withDataLock_ の中で呼ぶと、ロックを外した後に実行する。
- *  isAttendance: 打刻・勤怠を変えたとき true。申請や有給だけなら、前に勤めていた月の出勤簿は作り直さない（isPastEmploymentLog_）
+ *  isAttendance: 打刻・勤怠を変えたとき true。前に勤めていた月の出勤簿は、その月の勤怠を直したときだけ作り直す（isPastEmploymentLog_）
  */
 function markAttendanceLogDirty_(staffId, yearMonth, isAttendance) {
   if (!staffId || !yearMonth) return;
@@ -5206,12 +5243,17 @@ function markAttendanceLogDirty_(staffId, yearMonth, isAttendance) {
     LOG_DIRTY_QUEUE_.push([staffId, yearMonth, isAttendance]);
     return;
   }
-  // 月初の週の残業（週 44 時間超）は前月の勤怠も使って決まるので、翌月の勤怠があれば翌月分も作り直す
-  const next = addMonthsLegal_(yearMonth + '-01', 1).slice(0, 7);
-  const nextExists = !!getSpreadsheet().getSheetByName(attendanceSheetName_(Number(next.slice(0, 4)), Number(next.slice(5))));
-  const staff = isAttendance || yearMonth >= todayYmd_().slice(0, 7) ? null
-    : readSheetRows_(SHEETS.STAFF_MASTER).find(function (s) { return String(s.staff_id) === String(staffId); });
-  const months = (nextExists ? [yearMonth, next] : [yearMonth]).filter(function (ym) { return !staff || !isPastEmploymentLog_(staff, ym); });
+  let months = [yearMonth];
+  try {
+    // 月初の週の残業（週 44 時間超）は前月の勤怠も使って決まるので、翌月の勤怠があれば翌月分も作り直す
+    const next = addMonthsLegal_(yearMonth + '-01', 1).slice(0, 7);
+    if (getSpreadsheet().getSheetByName(attendanceSheetName_(Number(next.slice(0, 4)), Number(next.slice(5))))) months.push(next);
+    const staff = yearMonth >= todayYmd_().slice(0, 7) ? null
+      : readSheetRows_(SHEETS.STAFF_MASTER).find(function (s) { return String(s.staff_id) === String(staffId); });
+    if (staff) months = months.filter(function (ym) { return (isAttendance && ym === yearMonth) || !isPastEmploymentLog_(staff, ym); });
+  } catch (e) {
+    Logger.log('markAttendanceLogDirty_: ' + (e && e.message ? e.message : e)); // 調べられなければ、そのまま作り直す
+  }
   if (!months.length) return;
   try {
     // このリクエストで行った書き込みを確定させてから記録する
@@ -6336,7 +6378,7 @@ function submitShiftRequestCore_(body) {
   const newDateSet = {};
   for (let k = 0; k < incomingOff.length; k++) newDateSet[incomingOff[k].date] = true;
   if (paidPlan) {
-    const conflict = Object.keys(paidPlan.desired).filter(function (d) {
+    const conflict = paidPlan.toAppend.filter(function (d) { // 前から承認待ちの有給は、そのまま残す
       return existingByDate[d] && existingByDate[d].status === 'approved';
     });
     if (conflict.length > 0) {
