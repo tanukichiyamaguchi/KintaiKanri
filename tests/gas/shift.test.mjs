@@ -144,6 +144,28 @@ test('シフト表の「有給」: 見るのは前月から 3 か月先まで。
   assert.deepEqual([balance(shop), detail(shop, HANAKO).paidLeaveBalance, shop.admin('paid-leave/all').data.length], [2, 5, 3]);
 });
 
+test('シフト表の「有給」: 確定したかを確かめられない月（給与のシートの見出しが変えられた）があっても、ほかの月とほかの人の日は反映する', () => {
+  const shop = twoPeople(5, 5);
+  const sync = () => {
+    const result = shop.gas.call('ensureShiftPaidLeaveSynced_', true);
+    return ['registered', 'cancelled', 'skipped'].map(key => result[key].map(x => `${x.name} ${x.date}${x.reason ? `: ${x.reason}` : ''}`));
+  };
+  shop.shift('2026-11', { [NAME]: { 24: '有給' } });
+  assert.deepEqual(sync(), [['試験 一郎 2026-11-24'], [], []]);
+  // 11/24 の有給を 11/25 に移した後、11 月分の給与のシートを読めなくなった
+  shop.shift('2026-11', { [NAME]: { 24: '休', 25: '有給' } });
+  shop.shift('2026-12', { [NAME]: { 14: '有給' }, '見本 花子': { 15: '有給' } });
+  shop.gas.setSheet('給与_202611', [['スタッフID', '氏名'], [HANAKO, '見本 花子']]);
+  const [registered, cancelled, skipped] = sync();
+  assert.deepEqual([registered, cancelled], [['試験 一郎 2026-12-14', '見本 花子 2026-12-15'], []]);
+  assert.deepEqual(skipped.map(x => x.slice(0, 16)), ['試験 一郎 2026-11-24', '試験 一郎 2026-11-25']);
+  skipped.forEach(x => assert.match(x, /: シート「給与_202611」の 1 行目に、見出し「.+」が見つかりません。見出しを元に戻してください$/));
+  // 読めるようになったら、残りも反映する
+  shop.gas.setSheet('給与_202611', []);
+  assert.deepEqual(sync(), [['試験 一郎 2026-11-25'], ['試験 一郎 2026-11-24'], []]);
+  assert.deepEqual([balance(shop), detail(shop, HANAKO).paidLeaveBalance], [3, 4]);
+});
+
 test('シフト表の「有給」を登録すると、その日の希望休は取り消し、出勤簿も作り直す', () => {
   const shop = twoPeople(4, 0);
   shop.gas.evaluate('ensureShiftRequestsRowBased_(getOrCreateSheet(SHEETS.SHIFT_REQUESTS))');

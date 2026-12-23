@@ -10,7 +10,7 @@ const WEEKLY_HOURS = 44; // Beauty industry special measure
 
 // このコードのバージョン。Apps Script に最新コードが反映されているかを
 // メニュー「コードのバージョンを確認」で確認するための目印。
-const CODE_VERSION = '2026-12-23.2 (給与計算を作り直し: 残業は 1 日 8 時間超・週 44 時間超、令和 8 年度の保険料率、確定と給与明細 / 勤怠の休憩・実働はサーバーで計算し、修正の履歴を残す / 出勤簿に備考（有給・欠勤・遅刻など）を表示 / 有給の自動付与・シフト表の「有給」の自動登録・年 5 日の有給のお知らせ)';
+const CODE_VERSION = '2026-12-23.3 (給与計算を作り直し: 残業は 1 日 8 時間超・週 44 時間超、令和 8 年度の保険料率、確定と給与明細 / 勤怠の休憩・実働はサーバーで計算し、修正の履歴を残す / 出勤簿に備考（有給・欠勤・遅刻など）を表示 / 有給の自動付与・シフト表の「有給」の自動登録・年 5 日の有給のお知らせ)';
 
 // 月次出勤簿の提出期限: 毎月 7 日（前月分の出勤簿）。過ぎても打刻はできる
 const MONTHLY_SUBMISSION_DEADLINE_DAY = 7;
@@ -3527,7 +3527,7 @@ function shiftPaidLeaveToRegister_(staff, todayYmd) {
 
 /**
  * シフト表の「有給」を有給の記録に反映する（登録・取り消し）。呼ぶ側でロックを取ること。
- * 1 日分ずつ書き、書けなかった日は skipped に入れて次の人へ進む（その人の残りの日も、次に反映するときに行う）。
+ * 1 日分ずつ書く。登録できない日は skipped に入れて、次の日へ進む。書き込みに失敗したときは、その人の残りの日を、次に反映するときに行う。
  * 戻り値: { registered: [], cancelled: [], skipped: [], repaired: [] }（各要素 { staffId, name, date, reason? }）
  */
 function syncShiftPaidLeave_(todayYmd) {
@@ -3545,16 +3545,21 @@ function syncShiftPaidLeave_(todayYmd) {
   const ctx = readPaidLeaveRows_();
   const result = { registered: [], cancelled: [], skipped: [], repaired: [] };
   const nowIso = new Date().toISOString();
-  // write() が理由を返すか、書けなかったら skipped へ。書けたら done へ
-  const record = function (item, done, write) {
+  // check() が書けない理由を返すか、失敗したら skipped へ。書けたら done へ
+  const record = function (item, done, check, write) {
     let reason;
+    let isWriting = false;
     try {
-      reason = write();
+      reason = check();
+      if (!reason) {
+        isWriting = true;
+        write();
+      }
     } catch (e) {
       Logger.log('syncShiftPaidLeave_: ' + item.staffId + ' ' + item.date + ' failed: ' + (e && e.message ? e.message : e));
       reason = String(e && e.message ? e.message : e);
       // 読んである記録が、シートと違うかもしれない。この人の残りの日は、次に反映するときに読み直してから行う
-      delete staffById[item.staffId];
+      if (isWriting) delete staffById[item.staffId];
     }
     if (reason) result.skipped.push(Object.assign({ reason: reason }, item));
     else done.push(item);
@@ -3579,7 +3584,7 @@ function syncShiftPaidLeave_(todayYmd) {
       });
       if (taken) return false;
       const note = SHIFT_PAID_LEAVE_MARK + '（日付の年を修正: ' + r.date + ' → ' + fixed + '）';
-      if (!record({ staffId: r.staffId, name: st.name, from: r.date, date: fixed }, result.repaired, function () {
+      if (!record({ staffId: r.staffId, name: st.name, from: r.date, date: fixed }, result.repaired, function () { return ''; }, function () {
         writePaidLeave_(function (undo) { updateRowWithUndo_(ctx, r, { leave_date: fixed, remarks: note }, undo); });
       })) return true;
       try {
@@ -3608,11 +3613,14 @@ function syncShiftPaidLeave_(todayYmd) {
     if (!st || !win.months[r.date.slice(0, 7)]) return;
     const sh = win.byKey[r.staffId + '|' + r.date];
     // 読めない書き方（parseError）は、有給をやめたのかどうか分からないので、取り消さない
-    if (!sh || sh.parseError || sh.isPaidLeave || sh.isTentative || payrollLockError_(r.staffId, r.date.slice(0, 7))) return;
+    if (!sh || sh.parseError || sh.isPaidLeave || sh.isTentative) return;
+    let member;
     if (!record({ staffId: r.staffId, name: st.name, date: r.date }, result.cancelled, function () {
-      const member = readPaidLeaveStaff_(r.staffId);
-      const balanceError = paidLeaveBalanceError_(member.staff);
-      if (balanceError) return balanceError;
+      const locked = payrollLockError_(r.staffId, r.date.slice(0, 7));
+      if (locked) return locked;
+      member = readPaidLeaveStaff_(r.staffId);
+      return paidLeaveBalanceError_(member.staff);
+    }, function () {
       savePaidLeaveDay_(member, planPaidLeaveDay_(ctx, member.staff, r.date, 1), function (undo) {
         updateRowWithUndo_(ctx, r, {
           status: 'rejected',
@@ -3637,16 +3645,19 @@ function syncShiftPaidLeave_(todayYmd) {
     const recs = recordsByKey[key] || [];
     if (recs.some(function (r) { return r.status === 'approved'; })) return;
     const pendingSame = recs.filter(function (r) { return r.status === 'pending'; })[0] || null;
+    let member;
+    let plan;
     if (!record({ staffId: sh.staffId, name: st.name, date: sh.date }, result.registered, function () {
       const skipReason = shiftPaidLeaveSkipReason_(st.row, sh.date, recs);
       if (skipReason) return skipReason;
-      const member = st.member || readPaidLeaveStaff_(sh.staffId);
+      member = st.member || readPaidLeaveStaff_(sh.staffId);
       st.member = member; // 登録できない日が続いても、読むのは 1 人 1 回
       const balanceError = paidLeaveBalanceError_(member.staff);
       if (balanceError) return balanceError;
-      const plan = planPaidLeaveDay_(ctx, member.staff, sh.date, -1);
+      plan = planPaidLeaveDay_(ctx, member.staff, sh.date, -1);
       const pendingOther = (pendingCount[sh.staffId] || 0) - (pendingSame ? 1 : 0);
-      if (plan.balance - pendingOther < 0) return 'balance';
+      return plan.balance - pendingOther < 0 ? 'balance' : '';
+    }, function () {
       st.member = null; // 書いた後は読み直す
       savePaidLeaveDay_(member, plan, function (undo) {
         if (pendingSame) {

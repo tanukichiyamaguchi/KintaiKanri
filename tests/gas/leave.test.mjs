@@ -139,6 +139,11 @@ test('給与を確定した月の有給は、シフト表を変えても動か�
   shop.admin('paid-leave/overview');
   assert.equal(balance(shop), before);
   assert.deepEqual(shop.admin('paid-leave/all').data.map(r => [r.leaveDate, r.status]), [['2026-11-04', 'approved']]);
+  // メニューの「今すぐ反映」では、取り消さなかった日・登録しなかった日と、その理由を出す
+  const { skipped } = shop.gas.call('ensureShiftPaidLeaveSynced_', true);
+  assert.deepEqual(skipped.map(x => x.date), ['2026-11-04', '2026-11-05']);
+  assert.match(skipped[0].reason, /^この月の給与は確定済みのため/);
+  assert.match(skipped[1].reason, /^この日は出勤の記録があるため/);
 });
 
 // ---- 入社日からの数え直し ----
