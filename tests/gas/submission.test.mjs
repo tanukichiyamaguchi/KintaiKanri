@@ -190,7 +190,7 @@ test('提出: 予定が 1 日でも書いてあれば、残りの日を確かめ
   assert.equal(problem('2026-11-27 20:00', { 27: ['10:00', '10:01', 0] }), undefined);
 });
 
-test('提出: 承認待ちの有給と、在籍していない日の記録は、日付を示して受け付けない', () => {
+test('提出: 承認待ちの有給・在籍していない日の記録・前の日の勤務と重なる出勤は、日付を示して受け付けない', () => {
   const problem = before => {
     const shop = createShop();
     const work = weekdays('2026-11', ['10:00', '19:00']);
@@ -202,6 +202,8 @@ test('提出: 承認待ちの有給と、在籍していない日の記録は、
   };
   assert.equal(problem(() => {}), undefined);
   assert.match(problem(shop => shop.paidLeave(ICHIRO, '2026-11-04', 'pending')), /^審査待ちの申請があります。.*: 11\/4$/);
+  assert.match(problem(shop => shop.work('2026-11', ICHIRO, { 7: ['10:00', '01:30'], 8: ['01:00', '05:00'] })),
+    /^前の日の退勤（翌日の時刻）より前に、出勤しています。どちらかの時刻を直してください: 11\/8$/);
   const outside = /^入社日より前、または退職日より後に出勤の記録があります。管理者に確認してください: /;
   assert.match(problem(shop => shop.setStaff(ICHIRO, { hire_date: '2026-11-04' })), new RegExp(outside.source + '11/2、11/3$'));
   assert.match(problem(shop => shop.setStaff(ICHIRO, { retire_date: '2026-11-26' })), new RegExp(outside.source + '11/27、11/30$'));

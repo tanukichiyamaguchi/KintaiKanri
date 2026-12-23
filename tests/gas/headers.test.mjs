@@ -185,7 +185,7 @@ test('有給: 有給のシートの見出しが変わっている間は、付与
   assert.equal(overview().success, true);
   assert.deepEqual(state(), [9, 1, 1]); // 10 日付与 − 1 日
   let day = 10;
-  for (const [sheet, names] of [['有給休暇', ['ID', 'スタッフID', '取得希望日', 'ステータス']], ['有給付与履歴', ['ID', 'スタッフID', '区分', '対象日', '日数', '付与回数']]]) {
+  for (const [sheet, names] of [['有給休暇', ['ID', 'スタッフID', '取得希望日', 'ステータス', '備考']], ['有給付与履歴', ['ID', 'スタッフID', '区分', '対象日', '日数', '付与回数']]]) {
     for (const name of names) {
       const restore = rename(shop, sheet, name);
       shop.now(`2026-12-${++day} 12:00`);
@@ -199,6 +199,23 @@ test('有給: 有給のシートの見出しが変わっている間は、付与
   shop.now('2026-12-21 12:00');
   assert.equal(overview().success, true);
   assert.deepEqual(state(), [8, 2, 1]); // 戻したら、また動く
+});
+
+test('有給のメニュー: 見出しが変わっていて反映できないときは、待つようにではなく、直す見出しを知らせる', () => {
+  const shop = createShop({ now: '2026-12-10 12:00' });
+  let shown;
+  shop.gas.host.ui = { ButtonSet: { OK: 'OK' }, alert: (title, text) => { shown = [title, text]; } };
+  const press = menu => { shop.gas.evaluate(`${menu}()`); return shown; };
+  const menus = ['menuSyncShiftPaidLeave', 'menuProcessPaidLeaveGrants'];
+  menus.forEach(press);
+  const restore = rename(shop, '有給休暇', 'ステータス');
+  for (const menu of menus) {
+    assert.deepEqual(press(menu), ['反映に失敗しました', 'シート「有給休暇」の 1 行目に、見出し「ステータス」が見つかりません。見出しを元に戻してください']);
+  }
+  restore();
+  assert.deepEqual(menus.map(menu => press(menu)[0]), ['シフト表の有給', '有給の自動付与']);
+  shop.gas.host.lockBusy = true;
+  for (const menu of menus) assert.match(press(menu)[1], /^ほかの処理が実行中のため/);
 });
 
 test('スタッフの保存: 見出しが変わっていれば断り、同じ意味の列を足さない（ほかの人の交通費などが、空になったことにならない）', () => {

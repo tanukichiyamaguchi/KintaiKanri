@@ -313,19 +313,24 @@ function buildWorkDays_(src, staff) {
   const hired = toYmdString_(staff.hire_date);
   const retired = toYmdString_(staff.retire_date);
   const dailyMinutesOf = function (settings) { return settings ? settings.dailyMinutes : DAILY_LIMIT_MINUTES; };
+  const dayOf = function (n) { return new Date(src.year, src.month - 1, n); };
+  const dateOf = function (n) { return Utilities.formatDate(dayOf(n), scriptTimeZone_(), 'yyyy-MM-dd'); };
 
   const days = [];
-  const firstWeekday = new Date(src.year, src.month - 1, 1).getDay();
+  const firstWeekday = dayOf(1).getDay();
+  let dayBefore = attendanceFacts_((attendance[dateOf(-firstWeekday)] || [])[0]);
   for (let n = 1 - firstWeekday; n <= daysInMonth_(src.year, src.month); n++) {
-    const d = new Date(src.year, src.month - 1, n);
-    const date = Utilities.formatDate(d, scriptTimeZone_(), 'yyyy-MM-dd');
+    const d = dayOf(n);
+    const date = dateOf(n);
     const rows = attendance[date] || [];
+    const facts = attendanceFacts_(rows[0]);
+    const workedPastMidnight = !dayBefore.timeError && !!dayBefore.clockOut && dayBefore.clockOut < dayBefore.clockIn;
     const shift = shifts[date] || null;
     const absentShift = !!shift && !!shift.isAbsence && !shift.isTentative; // 管理者がシフト表に「欠勤」と書いた日
     const readable = !!shift && !shift.isTentative && !shift.parseError && !shift.isAbsence;
     const absence = (applications[date] || []).find(function (a) { return a.type === 'absence' && a.status === 'approved'; });
     const leaveStatuses = (leaves[date] || []).map(function (r) { return r.status; });
-    days.push(Object.assign(attendanceFacts_(rows[0]), {
+    days.push(Object.assign(facts, {
       date: date,
       weekday: d.getDay(),
       week: Math.floor((n - 1 + firstWeekday) / 7), // 日曜から土曜までを 1 つとする週の番号
@@ -334,6 +339,7 @@ function buildWorkDays_(src, staff) {
       past: date < src.today,
       employed: isEmployedOn_(date, hired, retired),
       duplicated: rows.length > 1,
+      overlapped: workedPastMidnight && !!facts.clockIn && facts.clockIn < dayBefore.clockOut, // 前の日の勤務が終わる前に出勤している
       remarks: attendanceEntryFromRow_(rows[0]).remarks.trim(),
       shift: shift,
       shiftExists: !!shiftMonths[date.slice(0, 7)],
@@ -346,6 +352,7 @@ function buildWorkDays_(src, staff) {
       paidLeave: leaveStatuses.indexOf('approved') !== -1,
       paidLeavePending: (leaves[date] || []).some(isWaiting_),
     }));
+    dayBefore = facts;
   }
   return days;
 }
@@ -449,10 +456,14 @@ function judgeWorkDay_(d) {
 
   if (!d.employed) {
     if (worked || d.clockIn || d.clockOut) issue('error', '入社日より前、または退職日より後に出勤の記録があります');
+    if (d.paidLeave) {
+      issue('error', '入社日より前、または退職日より後に、承認済みの有給があります（入社日・退職日と、「有給休暇」の画面の有給の、間違っているほうを直してください）');
+    }
     return r;
   }
   if (d.duplicated) issue('error', '同じ日の勤怠が 2 行以上あります');
   if (d.timeError) issue('error', d.timeError);
+  if (d.overlapped) issue('error', '前の日の退勤（翌日の時刻）より前に、出勤しています（重なった時間が二重にならないよう、どちらかの時刻を直してください）');
   if (d.past && !d.clockIn !== !d.clockOut) issue('error', '出勤か退勤の時刻が入っていません');
   const pending = d.paidLeavePending || d.applications.some(isWaiting_);
   if (pending) issue('error', '承認待ちの申請があります');
@@ -872,7 +883,7 @@ function calculatePayroll_(src, staff) {
   const submission = getBestSubmissionRecord_(staff.staff_id, src.ym, src.submissions);
   if (!submission || submission.status === 'draft') warning('出勤簿が提出されていません');
   else if (submission.status !== 'approved') error('出勤簿がまだ承認されていません（申請の承認）');
-  if (!time.workDays && !time.paidLeaveDays) error('出勤も有給も 1 日もありません。1 か月働いていない月は、このアプリでは確定できません');
+  if (employedDays && !time.workDays && !time.paidLeaveDays) error('出勤も有給も 1 日もありません。1 か月働いていない月は、このアプリでは確定できません');
   issues.push.apply(issues, shiftIssues_(src, allDays));
   if (time.nightMinutes) {
     warning('深夜（22 時〜翌 5 時）の勤務があります。休憩の時刻を記録していないため、深夜手当は休憩を引かずに計算しています');
@@ -1152,14 +1163,15 @@ function isFinalized_(row) {
 
 /**
  * その月の給与計算の対象者: 在籍していた人と、確定済みの人。
- * 在籍の期間から外れていても、その月に勤怠がある人は入れる（入社日・退職日か勤怠のどちらかが違うので、確かめてもらう）。
+ * 在籍の期間から外れていても、その月に勤怠か承認済みの有給がある人は入れる（入社日・退職日か記録のどちらかが違うので、確かめてもらう）。
  */
 function payrollStaff_(src) {
-  const punched = src.monthAttendance.filter(hasAttendance_).filter(function (r) {
-    return formatDateOnly_(r.date).slice(0, 7) === src.ym;
-  }).map(function (r) { return String(r.staff_id); });
+  const inMonth = function (key) { return function (r) { return formatDateOnly_(r[key]).slice(0, 7) === src.ym; }; };
+  const recorded = src.monthAttendance.filter(hasAttendance_).filter(inMonth('date'))
+    .concat(src.leaves.filter(function (r) { return r.status === 'approved'; }).filter(inMonth('leave_date')))
+    .map(function (r) { return String(r.staff_id); });
   return src.staff.filter(function (s) {
-    if (finalizedRowOf_(src, s.staff_id) || punched.indexOf(String(s.staff_id)) !== -1) return true;
+    if (finalizedRowOf_(src, s.staff_id) || recorded.indexOf(String(s.staff_id)) !== -1) return true;
     const retired = toYmdString_(s.retire_date);
     if (toYmdString_(s.hire_date) > src.lastDate) return false;
     return retired ? retired >= src.ym + '-01' : s.status === 'active';

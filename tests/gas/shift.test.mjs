@@ -166,6 +166,18 @@ test('シフト表の「有給」: 確定したかを確かめられない月（
   assert.deepEqual([balance(shop), detail(shop, HANAKO).paidLeaveBalance], [3, 4]);
 });
 
+test('シフト表の「有給」: 残日数が足りない人の早い日を確かめられなかったら、その 1 日分を残しておき、後の日で先に使わない', () => {
+  const shop = twoPeople(2, 0);
+  const sync = () => { shop.admin('paid-leave/overview'); return [balance(shop), leaves(shop, ICHIRO).map(r => r[0])]; };
+  shop.shift('2026-11', { [NAME]: { 25: '有給' } });
+  shop.shift('2026-12', { [NAME]: { 14: '有給', 15: '有給' } });
+  shop.gas.setSheet('給与_202611', [['スタッフID', '氏名'], [HANAKO, '見本 花子']]); // 11 月分は、確定したかを確かめられない
+  assert.deepEqual(sync(), [1, ['2026-12-14']]);
+  assert.deepEqual(sync(), [1, ['2026-12-14']]);
+  shop.gas.setSheet('給与_202611', []);
+  assert.deepEqual(sync(), [0, ['2026-12-14', '2026-11-25']]);
+});
+
 test('シフト表の「有給」を登録すると、その日の希望休は取り消し、出勤簿も作り直す', () => {
   const shop = twoPeople(4, 0);
   shop.gas.evaluate('ensureShiftRequestsRowBased_(getOrCreateSheet(SHEETS.SHIFT_REQUESTS))');

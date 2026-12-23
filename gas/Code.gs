@@ -10,7 +10,7 @@ const WEEKLY_HOURS = 44; // Beauty industry special measure
 
 // このコードのバージョン。Apps Script に最新コードが反映されているかを
 // メニュー「コードのバージョンを確認」で確認するための目印。
-const CODE_VERSION = '2026-12-23.3 (給与計算を作り直し: 残業は 1 日 8 時間超・週 44 時間超、令和 8 年度の保険料率、確定と給与明細 / 勤怠の休憩・実働はサーバーで計算し、修正の履歴を残す / 出勤簿に備考（有給・欠勤・遅刻など）を表示 / 有給の自動付与・シフト表の「有給」の自動登録・年 5 日の有給のお知らせ)';
+const CODE_VERSION = '2026-12-23.4 (給与計算を作り直し: 残業は 1 日 8 時間超・週 44 時間超、令和 8 年度の保険料率、確定と給与明細 / 勤怠の休憩・実働はサーバーで計算し、修正の履歴を残す / 出勤簿に備考（有給・欠勤・遅刻など）を表示 / 有給の自動付与・シフト表の「有給」の自動登録・年 5 日の有給のお知らせ)';
 
 // 月次出勤簿の提出期限: 毎月 7 日（前月分の出勤簿）。過ぎても打刻はできる
 const MONTHLY_SUBMISSION_DEADLINE_DAY = 7;
@@ -1995,9 +1995,9 @@ function updateStaffCore_(body, session) {
   };
   if (restarts || nextBalance !== balance) writePaidLeaveBalance_('スタッフの情報', table, row, nextBalance, write);
   else writeAllOrNothing_('スタッフの情報', write);
-  // 入社日・在籍状況が変わったら、有給の付与予定が変わるので、今日の処理をやり直す
-  const changed = function (key) { return values[key] !== undefined && values[key] !== current[key]; };
-  if (changed('status') || (values.hire_date !== undefined && values.hire_date !== toYmdString_(current.hire_date))) {
+  // 入社日・退職日・在籍状況が変わったら、有給の付与予定が変わるので、今日の処理をやり直す
+  const isDateChanged = function (key) { return values[key] !== undefined && values[key] !== toYmdString_(current[key]); };
+  if ((values.status !== undefined && values.status !== current.status) || isDateChanged('hire_date') || isDateChanged('retire_date')) {
     invalidatePaidLeaveGrantMarker_();
   }
   return { success: true };
@@ -2078,7 +2078,8 @@ function readPaidLeaveRows_() {
   const sheet = getOrCreateSheet(SHEETS.PAID_LEAVE);
   const values = sheet.getDataRange().getValues();
   const headers = values[0];
-  requireColumns_(SHEETS.PAID_LEAVE, PAID_LEAVE_COLUMNS_USED, headers);
+  // 備考には、シフト表から登録した有給の印が入っている。読めないと、シフト表が変わっても取り消せない
+  requireColumns_(SHEETS.PAID_LEAVE, PAID_LEAVE_COLUMNS_USED.concat('remarks'), headers);
   const rows = [];
   for (let i = 1; i < values.length; i++) {
     const o = rowToObject_(headers, values[i]);
@@ -2885,6 +2886,7 @@ function planPaidLeaveGrantsForStaff_(staff, ledger, todayYmd, leaveDates) {
   const startBalance = paidLeaveBalanceFromCell_(staff.paid_leave_balance);
   const result = { entries: [], balance: startBalance, startBalance: startBalance };
   const hire = toYmdString_(staff.hire_date);
+  const retired = toYmdString_(staff.retire_date);
   if (startBalance === null || !hire || hire > todayYmd || !paidLeaveRecordMatches_(hire, ledger, todayYmd)) return result;
 
   // 「開始」の記録があれば、その日より後の付与だけを自動で足す
@@ -2905,7 +2907,7 @@ function planPaidLeaveGrantsForStaff_(staff, ledger, todayYmd, leaveDates) {
   const events = [];
   for (let n = 1; n <= 100; n++) {
     const gd = paidLeaveGrantDate_(hire, n);
-    if (gd > todayYmd) break;
+    if (gd > todayYmd || (retired && gd > retired)) break; // 最後の給与を確定するまで「在籍中」の人に、辞めた後の付与をしない
     if (grants[n] || gd <= baseline) continue; // 「開始」の日までの分は、そのときの残日数に含まれている
     grants[n] = { grantNo: n, date: gd, days: paidLeaveGrantDays_(n), active: false, lapsed: false };
     events.push({ type: 'grant', date: gd, grantNo: n });
@@ -3105,7 +3107,7 @@ function processPaidLeaveGrants_(todayYmd) {
 /**
  * 付与日・時効の日が来ていれば反映する（1 日 1 回だけ実際に処理する）。
  * 他のロックの中から呼ばないこと（同じロックを二重に取らないため）。
- * 処理できなかった場合（ほかの処理が実行中など）は何もしない（次の読み込みで行う）。
+ * ほかの処理が実行中なら何もせず null を返す（次の読み込みで行う）。失敗したときは、戻り値の error に理由を入れる。
  */
 function ensurePaidLeaveGrantsCurrent_(force) {
   const today = todayYmd_();
@@ -3146,13 +3148,13 @@ function ensurePaidLeaveGrantsCurrent_(force) {
     }
   } catch (e) {
     Logger.log('ensurePaidLeaveGrantsCurrent_ failed: ' + (e && e.message ? e.message : e));
-    return null;
+    return { changes: [], error: String(e && e.message ? e.message : e) };
   } finally {
     try { scriptLock.releaseLock(); } catch (e) { /* ignore */ }
   }
 }
 
-/** 入社日・在籍状況の変更後に、今日の処理をやり直せるようにする。 */
+/** 入社日・退職日・在籍状況の変更後に、今日の処理をやり直せるようにする。 */
 function invalidatePaidLeaveGrantMarker_() {
   try { PropertiesService.getScriptProperties().deleteProperty(PAID_LEAVE_GRANT_DONE_PROP); } catch (e) { /* ignore */ }
   try { CacheService.getScriptCache().remove(PAID_LEAVE_GRANT_CACHE_PREFIX + todayYmd_()); } catch (e) { /* ignore */ }
@@ -3173,10 +3175,11 @@ function staffNeedingPaidLeaveRecount_() {
   });
 }
 
-/** 次の付与（まだ来ていない最初の付与日と日数）。入社日が無ければ null。 */
+/** 次の付与（まだ来ていない最初の付与日と日数）。入社日が無いときと、退職日までに付与日が来ないときは null。 */
 function nextPaidLeaveGrant_(staff, ledger, todayYmd) {
   const hire = toYmdString_(staff && staff.hire_date);
   if (!hire) return null;
+  const retired = toYmdString_(staff.retire_date);
   const granted = {};
   (ledger || []).forEach(function (r) {
     if (r.kind === 'grant' && r.grantNo > 0) granted[r.grantNo] = true;
@@ -3184,6 +3187,7 @@ function nextPaidLeaveGrant_(staff, ledger, todayYmd) {
   for (let n = 1; n <= 100; n++) {
     const gd = paidLeaveGrantDate_(hire, n);
     if (gd <= todayYmd || granted[n]) continue;
+    if (retired && gd > retired) return null;
     return { date: gd, days: paidLeaveGrantDays_(n), serviceLength: paidLeaveServiceLabel_(n) };
   }
   return null;
@@ -3545,10 +3549,11 @@ function syncShiftPaidLeave_(todayYmd) {
   const ctx = readPaidLeaveRows_();
   const result = { registered: [], cancelled: [], skipped: [], repaired: [] };
   const nowIso = new Date().toISOString();
-  // check() が書けない理由を返すか、失敗したら skipped へ。書けたら done へ
+  // check() が書けない理由を返すか、失敗したら skipped へ。書けたら done へ。戻り値: 書けたら true、理由があれば false、失敗したら null
   const record = function (item, done, check, write) {
     let reason;
     let isWriting = false;
+    let isFailed = false;
     try {
       reason = check();
       if (!reason) {
@@ -3560,10 +3565,11 @@ function syncShiftPaidLeave_(todayYmd) {
       reason = String(e && e.message ? e.message : e);
       // 読んである記録が、シートと違うかもしれない。この人の残りの日は、次に反映するときに読み直してから行う
       if (isWriting) delete staffById[item.staffId];
+      isFailed = true;
     }
     if (reason) result.skipped.push(Object.assign({ reason: reason }, item));
     else done.push(item);
-    return !reason;
+    return isFailed ? null : !reason;
   };
 
   // 0) 年を取り違えて登録した有給を直す（シフト表の日付セルの年がシートの年と違っていた不具合の後始末）。
@@ -3647,7 +3653,7 @@ function syncShiftPaidLeave_(todayYmd) {
     const pendingSame = recs.filter(function (r) { return r.status === 'pending'; })[0] || null;
     let member;
     let plan;
-    if (!record({ staffId: sh.staffId, name: st.name, date: sh.date }, result.registered, function () {
+    const isDone = record({ staffId: sh.staffId, name: st.name, date: sh.date }, result.registered, function () {
       const skipReason = shiftPaidLeaveSkipReason_(st.row, sh.date, recs);
       if (skipReason) return skipReason;
       member = st.member || readPaidLeaveStaff_(sh.staffId);
@@ -3672,7 +3678,10 @@ function syncShiftPaidLeave_(todayYmd) {
           remarks: SHIFT_PAID_LEAVE_MARK,
         }, undo);
       });
-    })) return;
+    });
+    // 確かめに失敗した日の 1 日分は、取っておく（後の日が先に使うと、確かめられるようになったときに登録できない）
+    if (isDone === null && !pendingSame) pendingCount[sh.staffId] = (pendingCount[sh.staffId] || 0) + 1;
+    if (!isDone) return;
     if (pendingSame) {
       pendingSame.status = 'approved';
       pendingCount[sh.staffId] -= 1;
@@ -3690,7 +3699,8 @@ function syncShiftPaidLeave_(todayYmd) {
 
 /**
  * シフト表の「有給」を反映する（force でなければ 10 分に 1 回まで）。
- * 他のロックの中から呼ばないこと。ほかの処理が実行中なら何もしない（次の機会に行う）。
+ * 他のロックの中から呼ばないこと。ほかの処理が実行中なら何もせず null を返す（次の機会に行う）。
+ * 失敗したときも、画面の処理を止めないようエラーにはせず、戻り値の error に理由を入れる。
  */
 function ensureShiftPaidLeaveSynced_(force) {
   const res = runShiftPaidLeaveSync_(force);
@@ -3727,7 +3737,7 @@ function runShiftPaidLeaveSync_(force) {
     Logger.log('ensureShiftPaidLeaveSynced_ failed: ' + (e && e.message ? e.message : e));
     // 失敗したときも、アプリを開くたびに試して遅くならないよう、次は 10 分後に試す
     try { if (cache && !force) cache.put(SHIFT_PAID_LEAVE_SYNC_CACHE_KEY, '1', SHIFT_PAID_LEAVE_SYNC_SECONDS); } catch (e2) { /* ignore */ }
-    return null;
+    return { registered: [], cancelled: [], skipped: [], repaired: [], error: String(e && e.message ? e.message : e) };
   } finally {
     try { scriptLock.releaseLock(); } catch (e) { /* ignore */ }
   }
@@ -3763,6 +3773,7 @@ function menuSyncShiftPaidLeave() {
       ui.alert('シフト表の有給', 'ほかの処理が実行中のため、今は反映できませんでした。少し待ってからもう一度お試しください。', ui.ButtonSet.OK);
       return;
     }
+    if (res.error) throw new Error(res.error);
     const reasonLabel = { rejected: '取り消し・却下済みのため', balance: '残日数が足りないため' };
     const lines = []
       .concat(res.registered.map(function (x) { return '登録: ' + x.name + ' ' + x.date; }))
@@ -3786,6 +3797,7 @@ function menuProcessPaidLeaveGrants() {
       ui.alert('有給の自動付与', 'ほかの処理が実行中のため、今は反映できませんでした。少し待ってからもう一度お試しください。', ui.ButtonSet.OK);
       return;
     }
+    if (summary.error) throw new Error(summary.error);
     const lines = [];
     summary.changes.forEach(function (c) {
       c.entries.forEach(function (e) {
@@ -4691,6 +4703,7 @@ function submissionProblem_(staff, yearMonth) {
     }],
     ['出勤か退勤の時刻が入っていません', function (d) { return !d.clockIn !== !d.clockOut; }],
     ['出勤・退勤・休憩の時刻を確認してください', function (d) { return !!d.timeError; }],
+    ['前の日の退勤（翌日の時刻）より前に、出勤しています。どちらかの時刻を直してください', function (d) { return d.overlapped; }],
     ['有給の日に出勤の記録があります', function (d) { return d.paidLeave && d.workMinutes > 0; }],
     ['シフトでは出勤の日ですが、記録がありません。出勤した日は時刻を入れ、休んだ日は「欠勤」を申請してください。'
       + 'シフトが変わった日は、管理者にシフト表を直してもらってください', function (d) { return d.date <= src.today && noRecord(d); }],

@@ -369,7 +369,7 @@ export function PaidLeaveManagement() {
                           <span className="list-row-detail tabular">
                             {s.nextGrant
                               ? `${formatYmdSlash(s.nextGrant.date)} に ${s.nextGrant.days}日`
-                              : '入社日を登録すると表示されます'}
+                              : s.hireDate ? '退職日までにありません' : '入社日を登録すると表示されます'}
                           </span>
                         </div>
                         {ob && (

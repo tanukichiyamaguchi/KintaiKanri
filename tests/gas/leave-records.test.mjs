@@ -97,6 +97,20 @@ test('有給付与履歴: 入社日を直した日の「取消」「付与」「
   ]);
 });
 
+test('有給付与履歴: 辞めた後の日の付与はしない（最後の給与を確定するまで「在籍中」のままの人）。退職日の当日は付与し、退職日を消したら続きを付与する', () => {
+  const shop = createShop({ now: '2026-07-04 12:00' }); // 最初の付与は 7 月 5 日
+  shop.setStaff(ICHIRO, { paid_leave_balance: 0, retire_date: '2026-07-04' });
+  assert.equal(overview(shop).nextGrant, null);
+  shop.now('2026-07-06 12:00');
+  assert.deepEqual([overview(shop).balance, ledger(shop)], [0, []]);
+  assert.equal(update(shop, { retireDate: '2026-07-05' }).success, true);
+  assert.deepEqual([overview(shop).balance, ledger(shop).map(r => r.slice(0, 4))], [10, [['付与', '2026-07-05', 10, 1]]]);
+  shop.now('2027-07-10 12:00');
+  assert.deepEqual([overview(shop).balance, overview(shop).nextGrant], [10, null]);
+  assert.equal(update(shop, { retireDate: '' }).success, true);
+  assert.deepEqual([overview(shop).balance, overview(shop).nextGrant.date], [21, '2028-07-05']);
+});
+
 test('有給の画面の履歴: 本人の記録を、日付の新しい順に 30 件まで。同じ日の中は、後の記録が先', () => {
   const shop = createShop({ now: '2026-12-10 09:30' });
   shop.setStaff(ICHIRO, { hire_date: '2025-06-10', paid_leave_balance: 0 });

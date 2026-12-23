@@ -157,11 +157,45 @@ test('有給の日のシフトが空欄でも、計算は止まらずに知ら�
     [['warning', '有給の日が、シフト表では有給にも出勤の日にもなっていません（もともと休みの日には、有給は使えません）: 11/4（記入なし）']]);
 });
 
-test('退職した後の日の有給の記録は、有給の日数に数えない', () => {
-  const shop = november({ work: fill([23, 24, 25, 26, 27, 30], null) });
-  shop.setStaff(ICHIRO, { status: 'inactive', retire_date: '2026-11-20' });
-  shop.paidLeave(ICHIRO, '2026-11-24');
-  assert.equal(shop.payroll('2026-11').slip.paidLeaveDays, 0);
+test('在籍していない日に承認済みの有給があれば、日数に数えず、入社日・退職日との食い違いとして確定を止める', () => {
+  const stray = (staff, work) => {
+    const shop = november({ work: { 20: null, ...work } });
+    shop.setStaff(ICHIRO, staff);
+    shop.paidLeave(ICHIRO, '2026-11-20');
+    const seen = () => {
+      const { slip, issues } = shop.payroll('2026-11');
+      return [slip.paidLeaveDays, about(issues.map(x => [x.level, x.message]), '承認済みの有給')];
+    };
+    assert.deepEqual(seen(), [1, []]); // 入社日・退職日の当日
+    ['2026-11-19', '2026-11-24'].forEach(date => shop.paidLeave(ICHIRO, date));
+    shop.paidLeave(ICHIRO, '2026-11-25', 'rejected');
+    const [paidLeaveDays, found] = seen();
+    assert.equal(paidLeaveDays, 2);
+    assert.match(shop.finalize('2026-11').error, /入社日より前、または退職日より後に、承認済みの有給があります/);
+    return found;
+  };
+  const text = '入社日より前、または退職日より後に、承認済みの有給があります（入社日・退職日と、「有給休暇」の画面の有給の、間違っているほうを直してください）: ';
+  assert.deepEqual(stray({ retire_date: '2026-11-20' }, fill([19, 23, 24, 25, 26, 27, 30], null)), [text + '11/24']);
+  assert.deepEqual(stray({ hire_date: '2026-11-20' }, fill(weekdayList('2026-11').filter(d => d < 20 || d === 24 || d === 25), null)), [text + '11/19']);
+});
+
+test('前の日の勤務が終わる（翌日の時刻に退勤する）前に出勤している日があれば、時間が二重になるので確定できない', () => {
+  const text = '前の日の退勤（翌日の時刻）より前に、出勤しています（重なった時間が二重にならないよう、どちらかの時刻を直してください）: ';
+  const overlap = (work, lastDayOfOctober) => {
+    const shop = november({ work });
+    if (lastDayOfOctober) shop.work('2026-10', ICHIRO, { 31: lastDayOfOctober });
+    const found = about(shop.payroll('2026-11').issues.map(x => [x.level, x.message]), '前の日の退勤');
+    if (found.length) assert.match(shop.finalize('2026-11').error, /前の日の退勤（翌日の時刻）より前に、出勤しています/);
+    return found;
+  };
+  assert.deepEqual(overlap({ 4: ['10:00', '01:30'], 5: ['01:29', '10:00'] }), [text + '11/5']);
+  assert.deepEqual(overlap({ 4: ['10:00', '01:30'], 5: ['01:29', ''] }), [text + '11/5']);
+  assert.deepEqual(overlap({ 4: ['10:00', '01:30'], 5: ['01:30', '10:00'] }), []); // 終わった時刻からの出勤は、重ならない
+  assert.deepEqual(overlap({ 4: ['10:00', '19:00'], 5: ['01:00', '10:00'] }), []); // 前の日は、その日のうちに退勤
+  assert.deepEqual(overlap({ 4: ['10:00', '05:30'], 5: ['05:00', '14:00'] }), []); // 前の日の時刻の誤りとして知らせる
+  // 11 月 1 日は日曜日。前の日（10 月 31 日）は、残業の計算には使わない前の週だが、重なりは確かめる
+  assert.deepEqual(overlap({ 1: ['00:30', '09:00'] }, ['15:00', '01:00']), [text + '11/1']);
+  assert.deepEqual(overlap({ 1: ['01:00', '09:00'] }, ['15:00', '01:00']), []);
 });
 
 // ------------------------------------------------------------
@@ -511,20 +545,41 @@ test('対象者: 出勤の記録がまだなくても、月末の日の入社・
   assert.deepEqual(['2026-11-01', '2026-10-31'].map(retire_date => listed({ status: 'inactive', retire_date })), [true, false]);
 });
 
-test('対象者: 退職した人は、その月に働いた記録があるときだけ出す', () => {
-  const listed = row => {
+test('対象者: 退職した人は、その月に働いた記録か、承認済みの有給があるときだけ出す', () => {
+  const retired = () => {
     const shop = november();
-    shop.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-01-05', status: 'inactive', retire_date: '2026-10-31' });
+    shop.addStaff({
+      staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-01-05', monthly_salary: 200000, status: 'inactive', retire_date: '2026-10-31',
+    });
+    return shop;
+  };
+  const itemOf = shop => shop.admin('payroll/month', { year: 2026, month: 11 }).data.items.find(x => x.slip.staffId === HANAKO);
+  const listed = row => {
+    const shop = retired();
     shop.gas.evaluate(`(function () {
       const sheet = getAttendanceSheet(2026, 11);
       sheet.appendRow(toTableRow_({ headers: getHeaderRow_(sheet) }, ${JSON.stringify({ staff_id: HANAKO, ...row })}));
     })()`);
-    return shop.admin('payroll/month', { year: 2026, month: 11 }).data.items.some(x => x.slip.staffId === HANAKO);
+    return !!itemOf(shop);
+  };
+  const onLeave = (date, status) => {
+    const shop = retired();
+    shop.paidLeave(HANAKO, date, status);
+    return itemOf(shop);
   };
   assert.deepEqual([
     listed({ date: '2026-11-02', clock_in: '10:00' }), listed({ date: '2026-11-02', clock_out: '19:00' }), listed({ date: '2026-11-02', work_minutes: 480 }),
     listed({ date: '2026-11-02', remarks: 'メモ' }), listed({ date: '2026-10-30', clock_in: '10:00', clock_out: '19:00' }),
   ], [true, true, true, false, false]);
+  assert.deepEqual([
+    onLeave('2026-10-30'), onLeave('2026-12-01'), onLeave('2026-11-02', 'pending'), onLeave('2026-11-02', 'rejected'),
+  ], [undefined, undefined, undefined, undefined]);
+  // 食い違いを知らせる。金額は出さず、「出勤も有給も 1 日もありません」とも書かない
+  const { slip, issues } = onLeave('2026-11-02');
+  assert.equal(slip.netPay, undefined);
+  assert.deepEqual(messages({ issues }, 'error').map(m => m.replace(/（.*）/, '')), [
+    '所得税・住民税が入力されていません', '入社日より前、または退職日より後に、承認済みの有給があります: 11/2',
+  ]);
 });
 
 test('月全体の注意だけなら確定できる。確定した行には、いつ・だれが確定したかが残る', () => {
