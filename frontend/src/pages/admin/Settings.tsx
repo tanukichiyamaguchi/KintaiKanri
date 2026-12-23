@@ -3,10 +3,9 @@ import { payrollApi } from '../../api';
 import type { PayrollRates, PayrollSettings } from '../../types';
 import { useFetch } from '../../hooks/useFetch';
 import { useSave } from '../../hooks/useSave';
-import { FetchError, Field, Header, Loading, MonthSelect, Notice, Segmented, Spinner } from '../../components/common';
+import { FetchError, Field, Header, Loading, MonthSelect, Notice, ResultToast, Segmented, Spinner, type ResultMessage } from '../../components/common';
 import { formatMinutesAsTime, parseYen } from '../../utils/calculations';
 import { formatYearMonth } from '../../utils/yearMonth';
-import { ResultToast, type ResultMessage } from './ResultToast';
 
 /** 給与計算に使う決まりと保険料率。どちらも「何月分の給与から使うか」を付けて残す。 */
 export function SettingsPage() {

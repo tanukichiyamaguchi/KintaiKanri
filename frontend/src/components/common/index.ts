@@ -10,6 +10,7 @@ export { Segmented } from './Segmented';
 export { MonthSelect } from './MonthSelect';
 export { ModalButtons } from './ModalButtons';
 export { FetchError } from './FetchError';
+export { ResultToast, type ResultMessage } from './ResultToast';
 export { ApplicationModal } from './ApplicationModal';
 export { SubmissionDeadlineBanner } from './SubmissionDeadlineBanner';
 export { PaidLeaveNoticeBanner } from './PaidLeaveNoticeBanner';

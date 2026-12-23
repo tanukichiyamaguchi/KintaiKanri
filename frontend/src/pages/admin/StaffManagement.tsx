@@ -65,7 +65,7 @@ export function StaffManagement() {
       <Header
         title="スタッフ"
         actions={
-          <button type="button" onClick={() => setDialog({ kind: 'staff' })} className="btn btn-plain min-w-11" aria-label="スタッフを追加">
+          <button type="button" onClick={() => setDialog({ kind: 'staff' })} disabled={!staff.data} className="btn btn-plain min-w-11" aria-label="スタッフを追加">
             <Plus className="!h-[22px] !w-[22px] sm:!h-[18px] sm:!w-[18px]" strokeWidth={2.2} aria-hidden="true" />
             <span className="hidden sm:inline">スタッフを追加</span>
           </button>
@@ -286,7 +286,7 @@ function StaffForm({ staff, saving, onClose, onDone }: DialogProps & { staff?: S
       const value = values.standardMonthly;
       fields.standardMonthly = value === '' || value === NOT_ENROLLED ? value : Number(value);
     }
-    if (fields.paidLeaveBalance !== undefined) fields.paidLeaveBalanceBefore = staff?.paidLeaveBalance ?? undefined;
+    if (staff && fields.paidLeaveBalance !== undefined) fields.paidLeaveBalanceBefore = staff.paidLeaveBalance;
     if (changesPay) fields.payFromMonth = payFromMonth;
     if (staff && Object.keys(fields).length === 0) return onClose();
     // 画面を開いたときの値も送る（ほかの画面で変わっていれば、上書きされずエラーになる）
@@ -370,7 +370,9 @@ function StaffForm({ staff, saving, onClose, onDone }: DialogProps & { staff?: S
       </div>
       {staff?.leaveNeedsRecount && !leaveCheck && (
         <Notice type="warning">
-          {staff.paidLeaveBalance === null ? '有給残日数が数字になっていません。' : '入社日と、有給の付与の記録が合っていません。'}
+          {staff.paidLeaveBalance === null
+            ? `有給残日数が数字になっていません。いまの値は${staff.paidLeaveBalanceText}です。`
+            : '入社日と、有給の付与の記録が合っていません。'}
           {values.hireDate ? '保存するときに、入社日から有給を数え直します。' : '下の「有給休暇残日数」に、正しい日数を入れてください。'}
         </Notice>
       )}
@@ -410,6 +412,7 @@ function StaffForm({ staff, saving, onClose, onDone }: DialogProps & { staff?: S
 
       {leaveCheck && (
         <Notice type="warning">
+          <p className="font-semibold">まだ保存していません</p>
           <p className="whitespace-pre-line">{leaveCheck.message}</p>
         </Notice>
       )}

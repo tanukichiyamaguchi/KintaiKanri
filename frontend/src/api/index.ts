@@ -1189,7 +1189,7 @@ export const staffApi = {
     data: Partial<Staff> & {
       password?: string;
       before?: Partial<Staff>;
-      paidLeaveBalanceBefore?: number;
+      paidLeaveBalanceBefore?: number | null;
       payFromMonth?: string;
       leaveCheckedFor?: string;
     }

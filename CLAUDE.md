@@ -54,3 +54,4 @@ node --test tests/gas/*.test.mjs  # サーバー（gas/）の自動テスト（�
 - 認証はメールアドレスとパスワード。ログインで受け取るトークン（管理者8時間・スタッフ24時間）を、管理者の操作と給与明細ではサーバーが確認する
 - 日付・時刻は、端末の時間帯に関係なく日本時間で扱う（画面は utils/calculations.ts の toJapanTime など、サーバーは scriptTimeZone_()）
 - 本番のブランチ（claude/attendance-tracking-app-PquFH）へのマージで、画面と gas/ が自動で本番に反映される
+- 給与を1度でも確定した後は、前の版に戻さず、直した版を入れる（給与の確定がない版は、確定した記録を上書きする。docs/GAS_DEPLOYMENT.md「前の版に戻したいとき」）

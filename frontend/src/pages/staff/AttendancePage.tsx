@@ -1,15 +1,12 @@
 import { useState, useEffect, useMemo } from 'react';
-import { flushSync } from 'react-dom';
 import { useSearchParams } from 'react-router-dom';
 import {
   Save,
   AlertCircle,
-  CheckCircle,
   AlertTriangle,
   Send,
   Lock,
   Info,
-  RotateCw,
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useFetch } from '../../hooks/useFetch';
@@ -36,11 +33,14 @@ import type {
   ShiftDiffKind,
 } from '../../types';
 import {
+  FetchError,
   Header,
   Loading,
   Modal,
   MonthStepper,
   Notice,
+  ResultToast,
+  type ResultMessage,
   StaffSelect,
   ApplicationModal,
   SubmissionStatusBadge,
@@ -151,13 +151,20 @@ function currentApplication(apps: Application[], kind: ApplicationType): Applica
     .sort((a, b) => priority[a.status] - priority[b.status] || (a.submittedAt < b.submittedAt ? 1 : -1))[0];
 }
 
-/** 承認済みの申請に書かれた時刻のうち、今の勤怠と違うもの。 */
-function changedAfterApproval(apps: Application[], row: BulkAttendanceRow): Application | undefined {
-  return apps.find(a => {
-    const start = formatTimeOfDay(a.details.actualStart);
-    const end = formatTimeOfDay(a.details.actualEnd);
-    return a.status === 'approved' && ((start && start !== row.clockIn) || (end && end !== row.clockOut));
-  });
+/** 申請が承認された後に、時刻を変えたか休憩を短くしたときの知らせ。 */
+function changedAfterApproval(apps: Application[], row: BulkAttendanceRow): string | undefined {
+  for (const { type, status, details } of apps) {
+    if (status !== 'approved') continue;
+    const start = formatTimeOfDay(details.actualStart);
+    const end = formatTimeOfDay(details.actualEnd);
+    if ((start && start !== row.clockIn) || (end && end !== row.clockOut)) {
+      return `承認された${APPLICATION_TYPE_LABEL[type]}の申請の時刻（${start || '?'} - ${end || '?'}）と違います`;
+    }
+    // 短くした分は、承認されていない残業になる
+    if (type === 'break_deviation' && hasBothTimes(row) && row.breakMinutesIsManual && row.breakMinutes < (details.actualBreak ?? 0)) {
+      return `承認された休憩相違の申請の休憩（${details.actualBreak}分）より短くなっています`;
+    }
+  }
 }
 
 function formatMinutes(minutes: number): string {
@@ -201,12 +208,16 @@ export function AttendancePage() {
   const previous = useMemo(() => readCache<AttendanceLoadData>(cacheKeyOf(staffId, ym)), [staffId, ym]);
   const data = latest ?? previous;
   const loadError = monthError || staffList.error;
+  const reloadAll = () => {
+    reload();
+    staffList.reload();
+  };
 
   // 保存していない入力（日付 → 行）。base（もとにした内容）が今の内容と違えば、使わない
   const [draft, setDraft] = useState<{ base?: AttendanceLoadData; rows: Record<string, BulkAttendanceRow> }>({ rows: {} });
   const edits = data && draft.base === data ? draft.rows : NO_EDITS;
   const [isSaving, setIsSaving] = useState(false);
-  const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [message, setMessage] = useState<ResultMessage | null>(null);
   const [editReason, setEditReason] = useState('');
   const [showSubmitModal, setShowSubmitModal] = useState(false);
   const [submissionRemarks, setSubmissionRemarks] = useState('');
@@ -230,20 +241,25 @@ export function AttendancePage() {
     if (!data) return [];
     const { existing, shiftList, outsideDates = [], apps } = data;
     return daysInTargetMonth(ym).map(date => {
-      const saved = toRow(date, existing.find(r => r.date === date));
+      const record = existing.find(r => r.date === date);
+      const saved = toRow(date, record);
       const row = edits[date] ?? saved;
       const shift = shiftList.find(s => s.date === date);
       const diff = detectShiftDiff(date, shift, row.clockIn, row.clockOut, row.breakMinutes, row.breakMinutesIsManual);
+      // 休憩を直すまでは、差異を比べられない（サーバーは 0 分として返す）
+      const isBreakUnreadable = !!record?.breakIsUnreadable && row.breakMinutesIsManual && row.breakMinutes === saved.breakMinutes;
+      // これから来る日と、有給の申請が承認待ちの日は、まだ欠勤とはいえない
+      const isAbsenceUnknown = diff.kinds.includes('absence') && (date >= today || shift?.paidLeavePending);
       return {
         date,
         saved,
         row,
         shift,
         isChanged: !isSameRow(row, saved),
-        // これから来る日と、有給の申請が承認待ちの日は、まだ欠勤とはいえない
-        diff: diff.kinds.includes('absence') && (date >= today || shift?.paidLeavePending) ? { ...diff, kinds: [], hasIssue: false } : diff,
+        diff: isAbsenceUnknown || isBreakUnreadable ? { ...diff, kinds: [], hasIssue: false } : diff,
         apps: apps.filter(a => a.date === date && a.status !== 'cancelled'),
         isOutside: outsideDates.includes(date),
+        isBreakUnreadable,
         isMissingTime: !row.clockIn !== !row.clockOut && date < today,
         isUnfinished: date >= today && isWorkDay(shift) && !hasBothTimes(row),
       };
@@ -279,6 +295,7 @@ export function AttendancePage() {
       const kinds = new Set<ApplicationType>(d.diff.kinds);
       d.apps.filter(a => a.status === 'pending').forEach(a => kinds.add(a.type));
       if (d.isMissingTime) reasons.push(`${day}: ${d.row.clockIn ? '退勤' : '出勤'}の時刻を入れてください`);
+      if (d.isBreakUnreadable) reasons.push(`${day}: 休憩の分数を読み取れません。休憩の欄を空にして保存してください（自動の分数と違うときは、その後で入れ直してください）`);
       if (d.shift?.isPaidLeave && (d.row.clockIn || d.row.clockOut)) reasons.push(`${day}: 有給の日に出勤の記録があります`);
       if (d.shift?.paidLeavePending) reasons.push(`${day}: 有給の申請が承認待ちです`);
       kinds.forEach(kind => {
@@ -307,21 +324,17 @@ export function AttendancePage() {
     return res.success ? '' : res.error || '保存に失敗しました';
   };
 
-  const handleSave = async (button: HTMLElement) => {
+  const handleSave = async () => {
     setIsSaving(true);
     setMessage(null);
     const count = changedDays.length;
     const error = await saveChanges();
-    flushSync(() => {
-      setMessage(error ? { type: 'error', text: error } : { type: 'success', text: `保存しました（${count}日分）` });
-      if (!error) {
-        setEditReason('');
-        reload();
-      }
-      setIsSaving(false);
-    });
-    // お知らせの分だけ下へずれて、末尾のお知らせとボタンがタブに隠れることがあるので、見える位置に戻す
-    button.scrollIntoView({ block: 'center' });
+    setMessage(error ? { type: 'error', text: error } : { type: 'success', text: `保存しました（${count}日分）` });
+    if (!error) {
+      setEditReason('');
+      reload();
+    }
+    setIsSaving(false);
   };
 
   const handleSubmitMonthly = async () => {
@@ -364,20 +377,12 @@ export function AttendancePage() {
   const applicationTotal = days.reduce((n, d) => n + d.apps.length, 0);
   const applicationText = `(${countApps('approved')}承認/${countApps('pending')}待)`;
 
-  // 保存・提出の結果（ページ上部と末尾の両方に出す）
-  const resultCallout = message && (
-    <div className={`callout ${message.type === 'success' ? 'callout-success' : 'callout-danger'}`}>
-      {message.type === 'success' ? <CheckCircle aria-hidden="true" /> : <AlertCircle aria-hidden="true" />}
-      <p className="font-medium break-words">{message.text}</p>
-    </div>
-  );
-
   // 「下書き保存」「申請する」（ページ上部と末尾の両方に置く）
   const actionButtons = (
     <div className={`grid gap-3 ${isAdmin ? 'grid-cols-1' : 'grid-cols-2'}`}>
       <button
         type="button"
-        onClick={e => handleSave(e.currentTarget)}
+        onClick={handleSave}
         disabled={!canEdit || !hasUnsavedChanges}
         className={`btn ${isAdmin ? 'btn-filled' : 'btn-gray'}`}
       >
@@ -474,24 +479,7 @@ export function AttendancePage() {
           )}
         </section>
 
-        {/* 取得できなかったとき（足りない内容のまま編集・提出させない） */}
-        {loadError && (
-          <div className="callout callout-danger mt-3" role="alert">
-            <AlertCircle aria-hidden="true" />
-            <div className="min-w-0 flex-1">
-              <p className="font-medium break-words">{loadError}</p>
-              <p className="t-footnote mt-0.5 text-label-2">最新の内容を確認できるまで、入力と提出はできません。</p>
-              <button
-                type="button"
-                onClick={reload}
-                className="btn btn-sm btn-tinted mt-2"
-              >
-                <RotateCw aria-hidden="true" />
-                もう一度読み込む
-              </button>
-            </div>
-          </div>
-        )}
+        {loadError && !data && <FetchError error={loadError} onRetry={reloadAll} className="mt-3" />}
 
         {/* 差戻しの理由 */}
         {submission?.rejectionReason && submissionStatus === 'rejected' && (
@@ -505,9 +493,6 @@ export function AttendancePage() {
 
         {/* 操作（上部） */}
         {data && !isLocked && <div className="mt-4">{actionButtons}</div>}
-
-        {/* 結果のお知らせ（提出の確認の窓が開いている間は、窓の中に出す） */}
-        {message && !showSubmitModal && <div className="mt-3" role={message.type === 'error' ? 'alert' : 'status'}>{resultCallout}</div>}
 
         {/* 提出できない理由 */}
         {!isLocked && blockingReasons.length > 0 && (
@@ -569,15 +554,15 @@ export function AttendancePage() {
                 <span className="pl-3">備考</span>
               </div>
               <div className="list-group">
-                {days.map(({ date, row, shift, diff, apps, isChanged, isMissingTime, isOutside }) => {
+                {days.map(({ date, row, shift, diff, apps, isChanged, isMissingTime, isOutside, isBreakUnreadable }) => {
                   const workMinutes = workMinutesOf(row);
                   const overtimeMinutes = Math.max(0, workMinutes - DAILY_STANDARD_MINUTES);
-                  const changedApp = changedAfterApproval(apps, row);
                   const notes = [
                     isMissingTime && `${row.clockIn ? '退勤' : '出勤'}の時刻が入っていません`,
+                    isBreakUnreadable && '休憩の分数を読み取れません',
                     row.clockIn && row.clockOut && row.clockOut < row.clockIn && row.clockOut <= '05:00' && '翌日の退勤として計算します',
                     shift?.isPaidLeave && row.clockIn && '有給の日に出勤の記録があります',
-                    changedApp && `承認された${APPLICATION_TYPE_LABEL[changedApp.type]}の申請の時刻（${formatTimeOfDay(changedApp.details.actualStart) || '?'} - ${formatTimeOfDay(changedApp.details.actualEnd) || '?'}）と違います`,
+                    changedAfterApproval(apps, row),
                   ].filter(Boolean);
                   // シフトの時刻で埋めるのは、まだ入っていない欄だけ（打刻した時刻は変えない）
                   const canFillShift = canEdit && date <= today && !hasBothTimes(row)
@@ -779,13 +764,18 @@ export function AttendancePage() {
                   />
                 </label>
               )}
-              {/* 末尾のボタンを押した人にも結果が見えるように、ここにも出す（読み上げは上のお知らせだけ） */}
-              {!showSubmitModal && resultCallout}
               {!isLocked && actionButtons}
             </div>
           </>
         )}
       </main>
+
+      <ResultToast
+        message={showSubmitModal ? null : message} // 提出の確認の窓が開いている間は、窓の中に出す
+        setMessage={setMessage}
+        reloadError={data && (monthError ? `${monthError}（取得できるまで、入力と提出はできません）` : staffList.error)}
+        onReload={reloadAll}
+      />
 
       <ApplicationModal
         isOpen={!!appModal}

@@ -23,6 +23,8 @@ import {
   Modal,
   Notice,
   MonthStepper,
+  ResultToast,
+  type ResultMessage,
   Spinner,
   ApplicationStatusBadge,
   SubmissionStatusBadge,
@@ -32,7 +34,6 @@ import { refreshDashboard } from '../../api/dashboardStore';
 import { formatLocalDateTime, formatTimeOfDay } from '../../utils/calculations';
 import { REASON_TYPE_LABEL } from '../../utils/shiftDiff';
 import { currentYearMonth, formatDayLabel, formatYearMonth } from '../../utils/yearMonth';
-import { ResultToast, type ResultMessage } from './ResultToast';
 
 // 小さいボタン（高さ 32px）の見た目はそのままに、押せる範囲だけを上下に広げて 44px にする
 const SMALL_BUTTON_HIT = 'relative before:absolute before:inset-x-0 before:-inset-y-1.5';

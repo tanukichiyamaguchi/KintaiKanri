@@ -5,9 +5,8 @@ import { payrollApi, staffApi } from '../../api';
 import type { PayrollIssue, PayrollItem } from '../../types';
 import { useFetch } from '../../hooks/useFetch';
 import { useSave } from '../../hooks/useSave';
-import { FetchError, Field, Header, Loading, MonthStepper, Notice, Payslips } from '../../components/common';
+import { FetchError, Field, Header, Loading, MonthStepper, Notice, Payslips, ResultToast, type ResultMessage } from '../../components/common';
 import { FinalizeModal, IncentiveModal, ReopenModal, TaxModal } from './PayrollModals';
-import { ResultToast, type ResultMessage } from './ResultToast';
 import { formatCurrency } from '../../utils/calculations';
 import { currentYearMonth, dayColor, formatDayLabel, yearMonthParam } from '../../utils/yearMonth';
 

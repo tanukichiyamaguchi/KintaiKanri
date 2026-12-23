@@ -120,9 +120,11 @@ export function ShiftRequestPage() {
       setSelectedPaid(new Set());
       setMode('off');
     }
-    setExisting(found);
+    // 却下・取消の日しかない月は、備考を直しても消しても記録が変わらないので、欄に入れない
+    const note = found?.offDays.some(d => d.status === 'pending' || d.status === 'approved') ? found.remarks || '' : '';
+    setExisting(found && { ...found, remarks: note });
     setSelectedDates(offSet);
-    setRemarks(found?.remarks || '');
+    setRemarks(note);
   }, [staffId, targetYearMonth]);
 
   useEffect(() => { loadForMonth(); }, [loadForMonth]);

@@ -4,8 +4,7 @@ import { paidLeaveApi, localDateKey } from '../../api';
 import { refreshDashboard } from '../../api/dashboardStore';
 import type { PaidLeaveRequest, PaidLeaveLedgerEntry } from '../../types';
 import { useFetch } from '../../hooks/useFetch';
-import { FetchError, Header, Loading, Modal, Notice, Spinner } from '../../components/common';
-import { ResultToast, type ResultMessage } from './ResultToast';
+import { FetchError, Header, Loading, Modal, Notice, ResultToast, Spinner, type ResultMessage } from '../../components/common';
 import { daysBetweenYmd, formatYmdJp, formatYmdSlash, isYmd } from '../../utils/paidLeaveGrant';
 import { formatLocalDateTime } from '../../utils/calculations';
 import { formatMonthDay } from '../../utils/yearMonth';
@@ -348,10 +347,11 @@ export function PaidLeaveManagement() {
                             <AlertTriangle className="mt-0.5 h-5 w-5 flex-shrink-0 text-warning" aria-hidden="true" />
                             <div className="list-row-title">
                               <p className="t-body">
-                                {s.balance === null ? '有給残日数が数字になっていません' : '入社日と、有給の付与の記録が合っていません'}
+                                {s.balance === null ? `有給残日数が数字になっていません。いまの値は${s.balanceText}です。` : '入社日と、有給の付与の記録が合っていません'}
                               </p>
                               <p className="t-footnote text-label-2">
-                                自動の付与を止めています。「スタッフ」の画面でこの人を編集して保存すると、入社日から有給を数え直します。
+                                自動の付与を止めています。「スタッフ」の画面でこの人を編集して、
+                                {s.hireDate ? '保存すると、入社日から有給を数え直します。' : '「有給休暇残日数」に正しい日数を入れて保存してください。'}
                               </p>
                             </div>
                           </div>

@@ -11,6 +11,7 @@ export interface Staff {
   hireDate: string;
   retireDate: string;
   paidLeaveBalance: number | null; // シートのセルが数字になっていなければ null
+  paidLeaveBalanceText?: string;   // そのときの、セルの内容（「15日」など。何も入っていなければ 空欄）
   status: 'active' | 'inactive';
   birthDate: string;
   // 社会保険の標準報酬月額。加入していない人は '未加入'、まだ登録していなければ ''
@@ -82,6 +83,7 @@ export interface AttendanceRecord {
   clockOut?: string;
   breakMinutes: number;
   breakMinutesIsManual?: boolean;
+  breakIsUnreadable?: boolean; // シートに「なし」のような文字があり、休憩の分数を読み取れない（breakMinutes は 0 になる）
   workMinutes: number;
   remarks?: string;
   source?: AttendanceSource;
@@ -315,6 +317,7 @@ export interface PaidLeaveOverviewItem {
   name: string;
   hireDate: string;
   balance: number | null;          // シートのセルが数字になっていなければ null
+  balanceText?: string;            // そのときの、セルの内容（「15日」など。何も入っていなければ 空欄）
   pending: number;
   available: number;
   nextGrant: PaidLeaveNextGrant | null;
