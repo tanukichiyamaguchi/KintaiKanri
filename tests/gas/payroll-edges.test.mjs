@@ -179,6 +179,33 @@ test('在籍していない日に承認済みの有給があれば、日数に�
   assert.deepEqual(stray({ hire_date: '2026-11-20' }, fill(weekdayList('2026-11').filter(d => d < 20 || d === 24 || d === 25), null)), [text + '11/19']);
 });
 
+test('入り直した人: 前に勤めていたときの有給が前の月の最後の週にあっても、入り直した月の給与は確定できる。前の月の画面では知らせる', () => {
+  const shop = createShop({ now: '2027-01-12 12:00' });
+  shop.setStaff(ICHIRO, { hire_date: '2026-12-02' }); // 11/30 まで勤めて、12/2 に入り直した
+  shop.shift('2026-11', { [NAME]: { 30: '有給' } });
+  shop.shift('2026-12', { [NAME]: weekdays('2026-12', FULL, [1]) });
+  shop.work('2026-12', ICHIRO, weekdays('2026-12', WORKED, [1]));
+  shop.paidLeave(ICHIRO, '2026-11-30');
+  shop.approveMonth(ICHIRO, '2026-12');
+  shop.tax('2026-12', ICHIRO, 5000, 10000);
+  assert.deepEqual(shop.payroll('2026-12').issues.filter(x => x.level === 'error' || x.message.includes('前の月')), []);
+  assert.equal(shop.finalize('2026-12').success, true);
+  assert.equal(about(shop.payroll('2026-11').issues.map(x => [x.level, x.message]), '承認済みの有給があります').length, 1);
+});
+
+test('在籍していない日の記録で一覧に出た人には、確定できない理由を必ず出す（同じ日の行が 2 つ・読み取れない日付の有給）', () => {
+  const early = november({ work: { 2: null, 3: null, 4: ['', '', 0, 'メモ'] } });
+  early.work('2026-11', ICHIRO, { 4: WORKED }); // 2 行目にだけ、入社日の前の日の出勤がある
+  early.setStaff(ICHIRO, { hire_date: '2026-11-05' });
+  assert.deepEqual(about(early.payroll('2026-11').issues.map(x => [x.level, x.message]), '2 行以上'), ['同じ日の勤怠が 2 行以上あります: 11/4']);
+  assert.match(early.finalize('2026-11').error, /同じ日の勤怠が 2 行以上あります/);
+
+  const left = november();
+  left.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-01-05', retire_date: '2026-10-31', status: 'inactive', monthly_salary: 208000 });
+  left.gas.appendRow('有給休暇', ['row-1', HANAKO, '見本 花子', '2026-10-01', '2026-11-12(木)', '承認', '', '']);
+  assert.equal(about(left.payroll('2026-11', HANAKO).issues.map(x => [x.level, x.message]), '出勤も有給も 1 日もありません').length, 1);
+});
+
 test('前の日の勤務が終わる（翌日の時刻に退勤する）前に出勤している日があれば、時間が二重になるので確定できない', () => {
   const text = '前の日の退勤（翌日の時刻）より前に、出勤しています（重なった時間が二重にならないよう、どちらかの時刻を直してください）: ';
   const overlap = (work, lastDayOfOctober) => {
@@ -192,6 +219,7 @@ test('前の日の勤務が終わる（翌日の時刻に退勤する）前に�
   assert.deepEqual(overlap({ 4: ['10:00', '01:30'], 5: ['01:29', ''] }), [text + '11/5']);
   assert.deepEqual(overlap({ 4: ['10:00', '01:30'], 5: ['01:30', '10:00'] }), []); // 終わった時刻からの出勤は、重ならない
   assert.deepEqual(overlap({ 4: ['10:00', '19:00'], 5: ['01:00', '10:00'] }), []); // 前の日は、その日のうちに退勤
+  assert.deepEqual(overlap({ 4: ['10:00', '01:30'], 5: null }), []); // 次の日は出勤していない
   assert.deepEqual(overlap({ 4: ['10:00', '05:30'], 5: ['05:00', '14:00'] }), []); // 前の日の時刻の誤りとして知らせる
   // 11 月 1 日は日曜日。前の日（10 月 31 日）は、残業の計算には使わない前の週だが、重なりは確かめる
   assert.deepEqual(overlap({ 1: ['00:30', '09:00'] }, ['15:00', '01:00']), [text + '11/1']);

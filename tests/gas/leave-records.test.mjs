@@ -99,7 +99,9 @@ test('有給付与履歴: 入社日を直した日の「取消」「付与」「
 
 test('有給付与履歴: 辞めた後の日の付与はしない（最後の給与を確定するまで「在籍中」のままの人）。退職日の当日は付与し、退職日を消したら続きを付与する', () => {
   const shop = createShop({ now: '2026-07-04 12:00' }); // 最初の付与は 7 月 5 日
-  shop.setStaff(ICHIRO, { paid_leave_balance: 0, retire_date: '2026-07-04' });
+  shop.setStaff(ICHIRO, { paid_leave_balance: 0, retire_date: '2026-07-05' });
+  assert.equal(overview(shop).nextGrant.date, '2026-07-05');
+  assert.equal(update(shop, { retireDate: '2026-07-04' }).success, true);
   assert.equal(overview(shop).nextGrant, null);
   shop.now('2026-07-06 12:00');
   assert.deepEqual([overview(shop).balance, ledger(shop)], [0, []]);
@@ -109,6 +111,55 @@ test('有給付与履歴: 辞めた後の日の付与はしない（最後の給
   assert.deepEqual([overview(shop).balance, overview(shop).nextGrant], [10, null]);
   assert.equal(update(shop, { retireDate: '' }).success, true);
   assert.deepEqual([overview(shop).balance, overview(shop).nextGrant.date], [21, '2028-07-05']);
+});
+
+test('入社日からの数え直し: 退職日より後の付与は数えない。退職日を消したら、足りない付与があるので、もう一度数え直しを求める', () => {
+  const start = retireDate => {
+    const shop = createShop({ now: '2027-07-10 12:00' }); // 付与は 2026 年と 2027 年の 7 月
+    shop.setStaff(ICHIRO, { paid_leave_balance: 0, retire_date: retireDate });
+    const recount = balance => update(shop, { hireDate: '2026-01-06', ...(balance && { leaveCheckedFor: '2026-01-06', paidLeaveBalance: balance }) });
+    const seen = () => { const { balance, needsRecount, nextGrant } = overview(shop); return [balance, needsRecount, nextGrant && nextGrant.date]; };
+    return { shop, recount, seen };
+  };
+  // 退職日の当日の付与は数える。退職日がまだ先なら、退職日のことは書かない
+  assert.equal(start('2027-07-06').recount().leaveCheck.balance, 21);
+  assert.equal(start('2027-07-05').recount().leaveCheck.balance, 10);
+  const later = start('2027-08-31').recount();
+  assert.equal(later.leaveCheck.balance, 21);
+  assert.doesNotMatch(later.error, /退職日/);
+
+  const { shop, recount, seen } = start('2027-03-31');
+  assert.deepEqual(recount().leaveCheck, { hireDate: '2026-01-06', balance: 10 });
+  assert.equal(recount(10).success, true);
+  assert.deepEqual([seen(), ledger(shop).filter(r => r[0] === '付与').map(r => r[1])], [[10, false, null], ['2026-07-06']]);
+  assert.equal(update(shop, { retireDate: '' }).success, true);
+  assert.deepEqual(seen(), [10, true, '2028-07-06']);
+  assert.deepEqual(recount().leaveCheck, { hireDate: '2026-01-06', balance: 21 });
+  assert.equal(recount(21).success, true);
+  assert.deepEqual(seen(), [21, false, '2028-07-06']);
+  // スタッフの追加も同じ（もう辞めた人を、最後の給与のために登録するとき）
+  const added = shop.admin('staff', { name: '見本 花子', email: 'hanako@example.com', password: 'staff-pass', paidLeaveBalance: 0, hireDate: '2026-01-06', retireDate: '2027-06-30' });
+  assert.deepEqual(added.leaveCheck, { hireDate: '2026-01-06', balance: 10 });
+  assert.match(added.error, /・付与: 2026年7月6日に 10 日（2028年7月5日まで）\n・退職日（2027年6月30日）より後の付与は、数えていません\n/);
+  // 退職日までで数え直した人も、時効は自動で処理する
+  const left = start('2027-03-31');
+  assert.equal(left.recount(10).success, true);
+  left.shop.now('2028-07-06 12:00');
+  assert.deepEqual(left.seen(), [0, false, null]);
+});
+
+test('もう付いた付与より前の退職日を入れたら、数え直しを確かめてもらってから、その付与を取り消す。付与日の当日なら、そのまま', () => {
+  const shop = createShop({ now: '2026-07-06 12:00' }); // 7/5 に 10 日付いた後
+  shop.setStaff(ICHIRO, { paid_leave_balance: 0 });
+  const seen = () => [overview(shop).balance, ledger(shop).map(r => r.slice(0, 2))];
+  assert.deepEqual(seen(), [10, [['付与', '2026-07-05']]]);
+  assert.equal(update(shop, { retireDate: '2026-07-05' }).success, true);
+  const { error, leaveCheck } = update(shop, { retireDate: '2026-06-30' });
+  assert.deepEqual(leaveCheck, { hireDate: '2026-01-05', balance: 0 });
+  assert.match(error, /・付与: まだありません（最初の付与は2026年7月5日）\n・退職日（2026年6月30日）より後の付与は、数えていません\n.*\n・残日数: 0 日（いまの値は 10 日）/);
+  assert.deepEqual(seen(), [10, [['付与', '2026-07-05']]]);
+  assert.equal(update(shop, { retireDate: '2026-06-30', leaveCheckedFor: '2026-01-05', paidLeaveBalance: 0, paidLeaveBalanceBefore: 10 }).success, true);
+  assert.deepEqual(seen(), [0, [['取消', '2026-07-05'], ['開始', '2026-07-06']]]);
 });
 
 test('有給の画面の履歴: 本人の記録を、日付の新しい順に 30 件まで。同じ日の中は、後の記録が先', () => {

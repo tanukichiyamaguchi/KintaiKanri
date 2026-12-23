@@ -178,6 +178,26 @@ test('シフト表の「有給」: 残日数が足りない人の早い日を確
   assert.deepEqual(sync(), [0, ['2026-12-14', '2026-11-25']]);
 });
 
+test('シフト表の「有給」: 早い日を登録できなくても、後の日のために残しておく分を多く数えない', () => {
+  // シフト表の「有給」は 11/25 と 12/14
+  const after = (days, prepare) => {
+    const shop = twoPeople(days, 0);
+    shop.shift('2026-11', { [NAME]: { 25: '有給' } });
+    shop.shift('2026-12', { [NAME]: { 14: '有給' } });
+    prepare(shop);
+    shop.admin('paid-leave/overview');
+    return [balance(shop), leaves(shop, ICHIRO).sort()];
+  };
+  const breakNovember = shop => shop.gas.setSheet('給与_202611', [['スタッフID', '氏名'], [HANAKO, '見本 花子']]); // 11/25 を確かめられない
+  const requested = date => shop => { shop.paidLeave(ICHIRO, date, 'pending'); breakNovember(shop); };
+  // 後の日に本人の申請（承認待ち）があれば、その申請の分で承認済みにする
+  assert.deepEqual(after(1, requested('2026-12-14')), [0, [['2026-12-14', 'approved']]]);
+  // 早い日に本人の申請があれば、残しておくのはその 1 日分だけ
+  assert.deepEqual(after(2, requested('2026-11-25')), [1, [['2026-11-25', 'pending'], ['2026-12-14', 'approved']]]);
+  // 出勤していて、もう有給にならない日の分は、残しておかない
+  assert.deepEqual(after(1, shop => shop.work('2026-11', ICHIRO, { 25: ['10:00', '19:00'] })), [0, [['2026-12-14', 'approved']]]);
+});
+
 test('シフト表の「有給」を登録すると、その日の希望休は取り消し、出勤簿も作り直す', () => {
   const shop = twoPeople(4, 0);
   shop.gas.evaluate('ensureShiftRequestsRowBased_(getOrCreateSheet(SHEETS.SHIFT_REQUESTS))');

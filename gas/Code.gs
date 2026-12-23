@@ -10,7 +10,7 @@ const WEEKLY_HOURS = 44; // Beauty industry special measure
 
 // このコードのバージョン。Apps Script に最新コードが反映されているかを
 // メニュー「コードのバージョンを確認」で確認するための目印。
-const CODE_VERSION = '2026-12-23.4 (給与計算を作り直し: 残業は 1 日 8 時間超・週 44 時間超、令和 8 年度の保険料率、確定と給与明細 / 勤怠の休憩・実働はサーバーで計算し、修正の履歴を残す / 出勤簿に備考（有給・欠勤・遅刻など）を表示 / 有給の自動付与・シフト表の「有給」の自動登録・年 5 日の有給のお知らせ)';
+const CODE_VERSION = '2026-12-23.5 (給与計算を作り直し: 残業は 1 日 8 時間超・週 44 時間超、令和 8 年度の保険料率、確定と給与明細 / 勤怠の休憩・実働はサーバーで計算し、修正の履歴を残す / 出勤簿に備考（有給・欠勤・遅刻など）を表示 / 有給の自動付与・シフト表の「有給」の自動登録・年 5 日の有給のお知らせ)';
 
 // 月次出勤簿の提出期限: 毎月 7 日（前月分の出勤簿）。過ぎても打刻はできる
 const MONTHLY_SUBMISSION_DEADLINE_DAY = 7;
@@ -1903,7 +1903,7 @@ function handleCreateStaff(body) {
     // 有給: 付与日がもう来ている人は、残日数を確かめてもらってから登録する
     const today = todayYmd_();
     const hireDate = values.hire_date || '';
-    const recount = recountPaidLeave_(hireDate, [], today);
+    const recount = recountPaidLeave_(hireDate, [], today, values.retire_date);
     const check = recount.grants.length ? paidLeaveCheck_(body, hireDate, recount, [], balance) : null;
     if (check) return check;
     // 有給の記録を先に書く（途中で失敗しても、登録だけが残って付与がずれることがないように）
@@ -1952,16 +1952,18 @@ function updateStaffCore_(body, session) {
     };
   }
 
-  // 入社日を直したときと、退職した人を在籍に戻したときは、有給を入社日から数え直し、残日数を確かめてもらう
+  // 入社日を直したとき・退職した人を在籍に戻したとき・もう付いた付与より前の退職日を入れたときは、有給を入社日から数え直し、残日数を確かめてもらう
   const today = todayYmd_();
   const hireDate = toYmdString_(values.hire_date !== undefined ? values.hire_date : current.hire_date);
-  const recounts = !!hireDate && (values.hire_date !== undefined || (current.status === 'inactive' && values.status === 'active'));
+  const retireDate = toYmdString_(values.retire_date !== undefined ? values.retire_date : current.retire_date);
   const ledger = readPaidLeaveGrantRows_();
   const mine = ledger.rows.filter(function (r) { return r.staffId === String(current.staff_id); });
+  const dropsGrant = !!values.retire_date && mine.some(function (r) { return r.kind === 'grant' && r.date > retireDate; });
+  const recounts = !!hireDate && (values.hire_date !== undefined || dropsGrant || (current.status === 'inactive' && values.status === 'active'));
   const leaveDates = recounts ? readPaidLeaveRows_().rows.filter(function (r) {
     return r.staffId === String(current.staff_id) && r.status === 'approved';
   }).map(function (r) { return r.date; }) : [];
-  const recount = recounts && recountPaidLeave_(hireDate, leaveDates, today);
+  const recount = recounts && recountPaidLeave_(hireDate, leaveDates, today, retireDate);
   const check = recounts ? paidLeaveCheck_(body, hireDate, recount, mine, current.paid_leave_balance, Object.assign({}, current, values)) : null;
   if (check) return check;
   if (recounts && nextBalance === null) return { success: false, error: '有給残日数が数字になっていません。残日数を入力してから、もう一度保存してください' };
@@ -2727,16 +2729,16 @@ function appendPaidLeaveGrantEntries_(ctx, entries, undo) {
 }
 
 /**
- * 入社日から、今日までの有給を数え直す。使った日（承認済みの有給。これからの予定も含む）は、
+ * 入社日から、今日（退職日が過ぎていれば退職日）までの付与を並べて、有給を数え直す。使った日（承認済みの有給。これからの予定も含む）は、
  * その日に使えるいちばん古い付与分から引く。入社日より前の有給（前に勤めていたときの分）は数えない。
  * 戻り値: { grants: まだ有効な付与 [{ grantNo, date, days, left: 残り }], expired: 時効になった付与（left は消えた日数）,
  *          used: 使った日数, uncovered: 使える付与がない日, balance: 残日数 }
  */
-function recountPaidLeave_(hireYmd, leaveDates, todayYmd) {
+function recountPaidLeave_(hireYmd, leaveDates, todayYmd, retiredYmd) {
   const grants = [];
   for (let n = 1; hireYmd && n <= 100; n++) {
     const date = paidLeaveGrantDate_(hireYmd, n);
-    if (date > todayYmd) break;
+    if (date > todayYmd || (retiredYmd && date > retiredYmd)) break;
     grants.push({ grantNo: n, date: date, days: paidLeaveGrantDays_(n), left: paidLeaveGrantDays_(n) });
   }
   const used = leaveDates.filter(function (d) { return d >= hireYmd; }).sort();
@@ -2767,12 +2769,12 @@ function paidLeaveRecord_(ledger) {
 }
 
 /** 付与の記録が、入社日から計算した付与日と合っているか（まだ自動で足していない、「開始」より後の付与は除く）。 */
-function paidLeaveRecordMatches_(hireYmd, ledger, todayYmd) {
+function paidLeaveRecordMatches_(hireYmd, ledger, todayYmd, retiredYmd) {
   const record = paidLeaveRecord_(ledger);
   const isWrong = Object.keys(record.grantDates).some(function (n) {
     return record.grantDates[n] !== paidLeaveGrantDate_(hireYmd, Number(n));
   });
-  return !isWrong && recountPaidLeave_(hireYmd, [], todayYmd).grants.every(function (g) {
+  return !isWrong && recountPaidLeave_(hireYmd, [], todayYmd, retiredYmd).grants.every(function (g) {
     return record.grantDates[g.grantNo] || g.date > record.startDate;
   });
 }
@@ -2790,18 +2792,22 @@ function paidLeaveCheck_(body, hireYmd, recount, ledger, balance, staff) {
     && Object.keys(recorded).every(function (n) { return recorded[n] === paidLeaveGrantDate_(hireYmd, Number(n)); });
   if (isSame || body.leaveCheckedFor === hireYmd) return null;
 
+  const person = staff || { staff_id: 'new', name: body.name, hire_date: hireYmd, retire_date: body.retireDate };
+  const today = todayYmd_();
+  const retired = toYmdString_(person.retire_date);
   const adjusted = ledger.reduce(function (sum, r) { return r.kind === 'adjust' ? sum + r.days : sum; }, 0);
   const lines = recount.grants.map(function (g) {
     return '・付与: ' + jpDate_(g.date) + 'に ' + g.days + ' 日（' + jpDate_(paidLeaveExpiresOn_(g.date)) + 'まで）';
   });
   if (!lines.length) lines.push('・付与: まだありません（最初の付与は' + jpDate_(paidLeaveGrantDate_(hireYmd, 1)) + '）');
+  if (retired && retired < today) lines.push('・退職日（' + jpDate_(retired) + '）より後の付与は、数えていません');
   lines.push('・このアプリに記録のある有給（予定も含む）: ' + recount.used + ' 日');
   lines.push('・残日数: ' + recount.balance + ' 日（いまの値は ' + paidLeaveBalanceLabel_(balance) + '）');
   if (recount.uncovered.length) {
     lines.push('・付与日より前か、残りがない日の有給: ' + recount.uncovered.map(jpDate_).join('、') + '（入社日が正しいか確かめてください）');
   }
   if (adjusted) lines.push('・手で直した ' + (adjusted > 0 ? '+' : '') + adjusted + ' 日は、この残日数に入っていません');
-  const inShift = shiftPaidLeaveToRegister_(staff || { staff_id: 'new', name: body.name, hire_date: hireYmd, retire_date: body.retireDate }, todayYmd_());
+  const inShift = shiftPaidLeaveToRegister_(person, today);
   if (inShift.length) {
     lines.push('・シフト表に「有給」とあり、まだ登録していない日: ' + inShift.map(jpDate_).join('、') + '（この日は保存した後に自動で引くので、ここでは引かないでください）');
   }
@@ -2887,7 +2893,7 @@ function planPaidLeaveGrantsForStaff_(staff, ledger, todayYmd, leaveDates) {
   const result = { entries: [], balance: startBalance, startBalance: startBalance };
   const hire = toYmdString_(staff.hire_date);
   const retired = toYmdString_(staff.retire_date);
-  if (startBalance === null || !hire || hire > todayYmd || !paidLeaveRecordMatches_(hire, ledger, todayYmd)) return result;
+  if (startBalance === null || !hire || hire > todayYmd || !paidLeaveRecordMatches_(hire, ledger, todayYmd, retired)) return result;
 
   // 「開始」の記録があれば、その日より後の付与だけを自動で足す
   const baseline = paidLeaveRecord_(ledger).startDate;
@@ -3164,7 +3170,8 @@ function invalidatePaidLeaveGrantMarker_() {
 function paidLeaveNeedsRecount_(staff, ledgerRows) {
   if (paidLeaveBalanceFromCell_(staff.paid_leave_balance) === null) return true;
   const hire = toYmdString_(staff.hire_date);
-  return !!hire && !paidLeaveRecordMatches_(hire, ledgerRows.filter(function (r) { return r.staffId === String(staff.staff_id); }), todayYmd_());
+  const mine = ledgerRows.filter(function (r) { return r.staffId === String(staff.staff_id); });
+  return !!hire && !paidLeaveRecordMatches_(hire, mine, todayYmd_(), toYmdString_(staff.retire_date));
 }
 
 /** 在籍中で、有給の数え直しが必要な人。 */
@@ -3606,6 +3613,7 @@ function syncShiftPaidLeave_(todayYmd) {
 
   const recordsByKey = {};
   const pendingCount = {};
+  const heldCount = {}; // 確かめに失敗した日の分。後の日が先に使うと、確かめられるようになったときに登録できない
   ctx.rows.forEach(function (r) {
     const key = r.staffId + '|' + r.date;
     (recordsByKey[key] = recordsByKey[key] || []).push(r);
@@ -3661,8 +3669,9 @@ function syncShiftPaidLeave_(todayYmd) {
       const balanceError = paidLeaveBalanceError_(member.staff);
       if (balanceError) return balanceError;
       plan = planPaidLeaveDay_(ctx, member.staff, sh.date, -1);
-      const pendingOther = (pendingCount[sh.staffId] || 0) - (pendingSame ? 1 : 0);
-      return plan.balance - pendingOther < 0 ? 'balance' : '';
+      // 承認待ちの申請の分は残しておく（この日に申請があれば、その分を使う）
+      const kept = (pendingCount[sh.staffId] || 0) + (pendingSame ? -1 : heldCount[sh.staffId] || 0);
+      return plan.balance - kept < 0 ? 'balance' : '';
     }, function () {
       st.member = null; // 書いた後は読み直す
       savePaidLeaveDay_(member, plan, function (undo) {
@@ -3679,8 +3688,7 @@ function syncShiftPaidLeave_(todayYmd) {
         }, undo);
       });
     });
-    // 確かめに失敗した日の 1 日分は、取っておく（後の日が先に使うと、確かめられるようになったときに登録できない）
-    if (isDone === null && !pendingSame) pendingCount[sh.staffId] = (pendingCount[sh.staffId] || 0) + 1;
+    if (isDone === null && !pendingSame) heldCount[sh.staffId] = (heldCount[sh.staffId] || 0) + 1;
     if (!isDone) return;
     if (pendingSame) {
       pendingSame.status = 'approved';

@@ -620,6 +620,31 @@ test('歩合・税額の保存の途中で書き込みに失敗しても、前�
   check({ incomeTax: 5100, residentTax: 10000, yearEndAdjustment: 0, taxableAmount: 1 }, '税額');
 });
 
+test('翌月の給与を先に確定した後に、月末の退勤を直して翌月 1 日の出勤と重なったら、この月の画面で知らせる', () => {
+  const shop = createShop({ now: '2027-01-12 12:00' });
+  shop.shift('2026-11', { '試験 一郎': { ...weekdays('2026-11', '10:00-19:00'), 30: '15:00-00:00' } });
+  shop.shift('2026-12', { '試験 一郎': { ...weekdays('2026-12', '10:00-19:00'), 1: '01:00-10:00' } });
+  shop.work('2026-11', ICHIRO, { ...weekdays('2026-11', ['10:00', '19:00']), 30: ['15:00', '01:00'] });
+  shop.work('2026-12', ICHIRO, { ...weekdays('2026-12', ['10:00', '19:00']), 1: ['01:00', '10:00'] });
+  // 翌月をまだ確定していない人は、翌月の画面で確定が止まるので、ここには出さない
+  shop.addStaff({ staff_id: HANAKO, name: '見本 花子', email: 'hanako@example.com', hire_date: '2026-10-01', monthly_salary: 260000 });
+  shop.work('2026-11', HANAKO, { 30: ['15:00', '02:00'] });
+  shop.work('2026-12', HANAKO, { 1: ['01:00', '10:00'] });
+  for (const ym of ['2026-11', '2026-12']) { shop.approveMonth(ICHIRO, ym); shop.tax(ym, ICHIRO, 5000, 10000); }
+  assert.equal(shop.finalize('2026-12').success, true);
+  const notices = times => {
+    const rows = Object.entries(times).map(([date, [clockIn, clockOut]]) => ({ date, clockIn, clockOut, breakMinutes: 60, breakMinutesIsManual: false, remarks: '' }));
+    assert.equal(shop.admin('attendance/bulk-save', { staffId: ICHIRO, year: 2026, month: 11, editorRole: 'admin', reason: '打刻の直し', rows }).success, true);
+    return shop.payroll('2026-11').monthIssues.filter(x => x.message.includes('月末の退勤')).map(x => `[${x.level}] ${x.message}`);
+  };
+  assert.deepEqual(notices({ '2026-11-30': ['15:00', '01:01'] }), ['[warning] 翌月（2026-12）の給与は確定済みですが、月末の退勤（翌日の時刻）より前に、'
+    + '翌月 1 日の出勤がある人がいます: 試験 一郎。重なった時間を両方の月で払わないよう、どちらかの時刻を直してください']);
+  assert.deepEqual(notices({ '2026-11-30': ['15:00', '01:00'] }), []);
+  // この月の中の重なりは、この月の誤りとして知らせる
+  assert.deepEqual(notices({ '2026-11-29': ['15:00', '01:30'], '2026-11-30': ['01:00', '10:00'] }), []);
+  assert.match(shop.finalize('2026-11').error, /前の日の退勤（翌日の時刻）より前に、出勤しています/);
+});
+
 test('翌月の給与を先に確定した後に、月末の週の勤怠を直したら、この月の画面でも知らせる', () => {
   const shop = createShop({ now: '2027-01-12 12:00' });
   // 12/5（土）にも働いて、12 月の最初の週は、11/30 からの 48 時間（残業 4 時間）

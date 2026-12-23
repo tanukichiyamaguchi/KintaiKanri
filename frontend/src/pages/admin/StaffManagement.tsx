@@ -239,8 +239,8 @@ function StaffForm({ staff, saving, onClose, onDone }: DialogProps & { staff?: S
 
   const set = <K extends keyof FormValues>(key: K, value: FormValues[K]) => setValues(prev => ({ ...prev, [key]: value }));
   const isChanged = (key: keyof FormValues) => values[key].trim() !== initial[key];
-  // 入社日か在籍状況を変え直したら、確かめ直す（自動で入れた残日数は元に戻す）
-  const setLeaveBasis = (change: Partial<Pick<FormValues, 'hireDate' | 'status'>>) => {
+  // 入社日・退職日・在籍状況を変え直したら、確かめ直す（自動で入れた残日数は元に戻す）
+  const setLeaveBasis = (change: Partial<Pick<FormValues, 'hireDate' | 'retireDate' | 'status'>>) => {
     setValues(prev => ({
       ...prev,
       ...change,
@@ -391,11 +391,12 @@ function StaffForm({ staff, saving, onClose, onDone }: DialogProps & { staff?: S
             </p>
           </div>
           <Field label="退職日" hint="退職が決まったら、先に入れておけます（最後の月の給与の計算に使います）。勤怠と給与の記録を残すため、スタッフの削除はできません。">
-            <input type="date" value={values.retireDate} onChange={e => set('retireDate', e.target.value)} className="input" />
+            <input type="date" value={values.retireDate} onChange={e => setLeaveBasis({ retireDate: e.target.value })} className="input" />
           </Field>
           {staff.status === 'inactive' && values.status === 'active' && (
             <Notice type="warning">
               辞めてから入り直した人は、入社日を入り直した日に直してください（直さないと、いなかった間の有給も付与されます）。
+              前に勤めていた月の給与は、直す前に確定してください（直した後は計算できません）。
             </Notice>
           )}
         </>

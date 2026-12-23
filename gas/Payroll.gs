@@ -455,8 +455,10 @@ function judgeWorkDay_(d) {
   const worked = d.workMinutes > 0;
 
   if (!d.employed) {
+    if (d.duplicated) issue('error', '同じ日の勤怠が 2 行以上あります');
     if (worked || d.clockIn || d.clockOut) issue('error', '入社日より前、または退職日より後に出勤の記録があります');
-    if (d.paidLeave) {
+    // 前の月の有給は、前の月の画面で知らせる（働いていない日なので、この月の最初の週の残業には関係しない）
+    if (d.paidLeave && d.inMonth) {
       issue('error', '入社日より前、または退職日より後に、承認済みの有給があります（入社日・退職日と、「有給休暇」の画面の有給の、間違っているほうを直してください）');
     }
     return r;
@@ -883,7 +885,10 @@ function calculatePayroll_(src, staff) {
   const submission = getBestSubmissionRecord_(staff.staff_id, src.ym, src.submissions);
   if (!submission || submission.status === 'draft') warning('出勤簿が提出されていません');
   else if (submission.status !== 'approved') error('出勤簿がまだ承認されていません（申請の承認）');
-  if (employedDays && !time.workDays && !time.paidLeaveDays) error('出勤も有給も 1 日もありません。1 か月働いていない月は、このアプリでは確定できません');
+  // 在籍していない人が一覧に出る理由（その日の記録）は、上の judged で知らせている
+  if (!time.workDays && !time.paidLeaveDays && (employedDays || !judged.some(function (j) { return j.issues.length; }))) {
+    error('出勤も有給も 1 日もありません。1 か月働いていない月は、このアプリでは確定できません');
+  }
   issues.push.apply(issues, shiftIssues_(src, allDays));
   if (time.nightMinutes) {
     warning('深夜（22 時〜翌 5 時）の勤務があります。休憩の時刻を記録していないため、深夜手当は休憩を引かずに計算しています');
@@ -1291,26 +1296,38 @@ function isChangedAfterFinalized_(src, staff, row, slip) {
 }
 
 /**
- * 翌月の給与を先に確定しているとき、今の計算と違う人を知らせる。月末の週の勤怠は、翌月の最初の週の残業の判定にも使うので、
- * この月の勤怠を直すと、翌月の金額が変わることがある（翌月の画面を開かないと、気づけないため）。
+ * 翌月の給与を先に確定しているとき、今の計算と違う人と、月末の退勤（翌日の時刻）が翌月 1 日の出勤と重なった人を知らせる。
+ * 月末の週の勤怠は、翌月の最初の週の残業の判定にも使うので、この月の勤怠を直すと、翌月の金額が変わることがある
+ * （どちらも、翌月の画面を開かないと、気づけないため）。
  */
 function nextMonthIssues_(src) {
   const next = addMonthsLegal_(src.ym + '-01', 1).slice(0, 7);
   const target = { year: Number(next.slice(0, 4)), month: Number(next.slice(5)) };
-  const warning = function (message) { return [{ level: 'warning', message: '翌月（' + next + '）の' + message }]; };
-  let names = [];
+  const warning = function (message) { return { level: 'warning', message: '翌月（' + next + '）の' + message }; };
+  const changed = [];
+  const overlapped = [];
   try {
     if (!finalizedRows_(target.year, target.month).length) return [];
     const after = loadPayrollMonth_(target);
-    names = payrollStaff_(after).filter(function (staff) {
+    payrollStaff_(after).forEach(function (staff) {
       const row = finalizedRowOf_(after, staff.staff_id);
-      return row && isChangedAfterFinalized_(after, staff, row, calculatePayroll_(after, staff).slip);
-    }).map(function (staff) { return staff.name; });
+      if (!row) return;
+      if (isChangedAfterFinalized_(after, staff, row, calculatePayroll_(after, staff).slip)) changed.push(staff.name);
+      if (buildWorkDays_(after, staff).some(function (d) { return d.inMonth && d.overlapped; })) overlapped.push(staff.name);
+    });
   } catch (e) {
-    return warning('確定した給与が、今の内容と合っているか確かめられませんでした: ' + e.message); // 翌月のシートの誤りで、この月の画面を止めない
+    return [warning('確定した給与が、今の内容と合っているか確かめられませんでした: ' + e.message)]; // 翌月のシートの誤りで、この月の画面を止めない
   }
-  return names.length ? warning('給与は確定済みですが、今計算すると金額が変わる人がいます: ' + names.join('、')
-    + '。翌月の画面で確かめてください（月末の週の勤怠は、翌月の残業の計算にも使います）') : [];
+  const issues = [];
+  if (changed.length) {
+    issues.push(warning('給与は確定済みですが、今計算すると金額が変わる人がいます: ' + changed.join('、')
+      + '。翌月の画面で確かめてください（月末の週の勤怠は、翌月の残業の計算にも使います）'));
+  }
+  if (overlapped.length) {
+    issues.push(warning('給与は確定済みですが、月末の退勤（翌日の時刻）より前に、翌月 1 日の出勤がある人がいます: ' + overlapped.join('、')
+      + '。重なった時間を両方の月で払わないよう、どちらかの時刻を直してください'));
+  }
+  return issues;
 }
 
 /** 給与計算の画面: その月の全員分。確定済みの人は、確定した内容を返す。何も保存しない。 */
